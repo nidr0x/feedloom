@@ -2773,7 +2773,7 @@ async fn pinned_client(url: &Url) -> Result<reqwest::Client, &'static str> {
             if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
                 return Err("non-public destination blocked");
             }
-            builder = builder.resolve(&domain, addresses[0]);
+            builder = builder.resolve_to_addrs(&domain, &addresses);
         }
         Host::Ipv4(address) => {
             if !is_public_ip(IpAddr::V4(address)) {
