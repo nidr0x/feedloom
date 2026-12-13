@@ -1,0 +1,12 @@
+Feedloom has been deployed!
+
+{{- if .Values.ingress.enabled }}
+Access the application via your configured Ingress host(s):
+{{- range .Values.ingress.hosts }}
+  - http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- else }}
+Forward the service locally to access Feedloom:
+  kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "feedloom.fullname" . }} 8080:{{ .Values.service.port }}
+  http://127.0.0.1:8080
+{{- end }}

@@ -1,0 +1,825 @@
+use std::{
+    env,
+    error::Error,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::db::{
+    self, DbPool, db_execute, db_fetch_all, db_fetch_all_scalar, db_fetch_optional,
+    db_fetch_optional_scalar,
+};
+use crate::search::build_fts_query;
+use ammonia::clean;
+use rmcp::{
+    ErrorData as McpError, ServiceExt, handler::server::wrapper::Parameters, schemars,
+    schemars::JsonSchema, tool, tool_router, transport::stdio,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, Postgres, QueryBuilder, Sqlite};
+
+#[derive(Clone)]
+struct FeedloomMcp {
+    pool: DbPool,
+    user_id: i64,
+}
+
+#[derive(Serialize, FromRow)]
+struct FeedSummary {
+    id: String,
+    title: String,
+    url: String,
+    folder: String,
+    unread_count: i64,
+}
+
+#[derive(Serialize, FromRow)]
+struct ArticleSummary {
+    id: String,
+    feed_id: String,
+    feed_title: String,
+    title: String,
+    url: Option<String>,
+    author: Option<String>,
+    summary: Option<String>,
+    published_at: Option<String>,
+    is_read: bool,
+    is_saved: bool,
+}
+
+#[derive(FromRow)]
+struct StoredArticle {
+    id: String,
+    feed_title: String,
+    title: String,
+    url: Option<String>,
+    author: Option<String>,
+    summary: Option<String>,
+    content_html: Option<String>,
+    published_at: Option<String>,
+    is_read: bool,
+    is_saved: bool,
+}
+
+#[derive(Serialize)]
+struct ArticleDetail {
+    id: String,
+    feed_title: String,
+    title: String,
+    url: Option<String>,
+    author: Option<String>,
+    summary: Option<String>,
+    content_text: Option<String>,
+    published_at: Option<String>,
+    is_read: bool,
+    is_saved: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListArticlesInput {
+    #[schemars(
+        description = "Optional full-text search across titles, authors, summaries and article text."
+    )]
+    query: Option<String>,
+    #[schemars(description = "Optional feed ID to restrict the result.")]
+    feed_id: Option<String>,
+    #[schemars(
+        description = "Optional folder name to aggregate articles across its subscribed feeds."
+    )]
+    folder: Option<String>,
+    #[schemars(description = "unread, read, saved or all. Defaults to unread.")]
+    state: Option<String>,
+    #[schemars(description = "newest or oldest by publication time. Defaults to newest.")]
+    sort: Option<String>,
+    #[schemars(description = "Only include articles published after this RFC 3339 timestamp.")]
+    after: Option<String>,
+    #[schemars(description = "Maximum number of results from 1 to 100. Defaults to 20.")]
+    limit: Option<i64>,
+    #[schemars(description = "Number of matching articles to skip for pagination. Defaults to 0.")]
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetArticleInput {
+    #[schemars(description = "ID returned by list_articles.")]
+    entry_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SetReadInput {
+    entry_id: String,
+    is_read: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SetSavedInput {
+    entry_id: String,
+    is_saved: bool,
+}
+
+#[tool_router(server_handler)]
+impl FeedloomMcp {
+    #[tool(description = "List the RSS feeds subscribed by this account and their unread counts.")]
+    async fn list_feeds(&self) -> Result<String, McpError> {
+        let feeds = db_fetch_all!(
+            &self.pool,
+            FeedSummary,
+            "SELECT f.id, f.title, f.url, s.folder, \
+             COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count \
+             FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
+             LEFT JOIN entries e ON e.feed_id = f.id \
+             LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+             WHERE s.user_id = $1 GROUP BY s.id, f.id, f.title, f.url, s.folder ORDER BY s.folder, f.title",
+            self.user_id,
+        )
+        .map_err(|_| database_error())?;
+        to_json(&feeds)
+    }
+
+    #[tool(
+        description = "List this account's articles with state (unread, read, saved or all), publication sort (newest or oldest), date and pagination filters; search titles, summaries and article bodies, including saved snapshots."
+    )]
+    async fn list_articles(
+        &self,
+        Parameters(input): Parameters<ListArticlesInput>,
+    ) -> Result<String, McpError> {
+        let limit = input.limit.unwrap_or(20).clamp(1, 100);
+        let offset = input.offset.unwrap_or(0).clamp(0, 1_000_000_000);
+        let after = match input.after {
+            Some(ref raw) => {
+                let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+                    return Err(McpError::invalid_params(
+                        "after must be an RFC 3339 timestamp",
+                        None,
+                    ));
+                };
+                Some(parsed.to_rfc3339())
+            }
+            None => None,
+        };
+        let state = input.state.as_deref().unwrap_or("unread");
+        let sort = input.sort.as_deref().unwrap_or("newest");
+        let search = input
+            .query
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
+        let entries = match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut query = QueryBuilder::<Sqlite>::new(
+                    "WITH article_rows AS ( \
+                     SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
+                     e.content_html, ax.content_html AS full_text_html, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, COALESCE(es.is_saved, FALSE) AS is_saved, \
+                     s.user_id, e.rowid AS live_rowid, e.created_at AS sort_at \
+                     FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
+                     LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                     LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
+                     UNION ALL \
+                     SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
+                     sa.content_html, sa.full_text_html, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, NULL AS live_rowid, sa.saved_at AS sort_at \
+                     FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
+                     JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
+                     ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.published_at, a.is_read, a.is_saved \
+                     FROM article_rows a WHERE a.user_id = ",
+                );
+                query.push_bind(self.user_id);
+                if let Some(feed_id) = input.feed_id {
+                    query.push(" AND a.feed_id = ").push_bind(feed_id);
+                }
+                if let Some(folder) = input.folder {
+                    query.push(" AND a.folder = ").push_bind(folder);
+                }
+                if let Some(search) = search {
+                    let pattern = format!("%{search}%");
+                    query
+                        .push(" AND (a.feed_title LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR a.title LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.author, '') LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.summary, '') LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.content_html, '') LIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.full_text_html, '') LIKE ")
+                        .push_bind(pattern);
+                    if let Some(fts_query) = build_fts_query(&search) {
+                        query
+                            .push(" OR a.live_rowid IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ")
+                            .push_bind(fts_query.clone())
+                            .push(") OR a.id IN (SELECT entry_id FROM article_extractions WHERE rowid IN (SELECT rowid FROM article_extractions_fts WHERE article_extractions_fts MATCH ")
+                            .push_bind(fts_query)
+                            .push("))");
+                    }
+                    query.push(")");
+                }
+                if let Some(after) = after {
+                    query
+                        .push(" AND a.published_at IS NOT NULL AND datetime(a.published_at) >= datetime(")
+                        .push_bind(after)
+                        .push(")");
+                }
+                crate::search::append_article_state_filter(&mut query, state)
+                    .map_err(|_| McpError::invalid_params("state must be unread, read, saved or all", None))?;
+                crate::search::append_article_order(&mut query, sort)
+                    .map_err(|_| McpError::invalid_params("sort must be newest or oldest", None))?;
+                query
+                    .push(" LIMIT ")
+                    .push_bind(limit)
+                    .push(" OFFSET ")
+                    .push_bind(offset);
+                query
+                    .build_query_as::<ArticleSummary>()
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| database_error())?
+            }
+            DbPool::Postgres(pool) => {
+                let mut query = QueryBuilder::<Postgres>::new(
+                    "WITH article_rows AS ( \
+                     SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
+                     e.content_html, ax.content_html AS full_text_html, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, COALESCE(es.is_saved, FALSE) AS is_saved, \
+                     s.user_id, e.created_at AS sort_at \
+                     FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
+                     LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                     LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
+                     UNION ALL \
+                     SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
+                     sa.content_html, sa.full_text_html, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, sa.saved_at AS sort_at \
+                     FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
+                     JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
+                     ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.published_at, a.is_read, a.is_saved \
+                     FROM article_rows a WHERE a.user_id = ",
+                );
+                query.push_bind(self.user_id);
+                if let Some(feed_id) = input.feed_id {
+                    query.push(" AND a.feed_id = ").push_bind(feed_id);
+                }
+                if let Some(folder) = input.folder {
+                    query.push(" AND a.folder = ").push_bind(folder);
+                }
+                if let Some(search) = search {
+                    let pattern = format!("%{search}%");
+                    query
+                        .push(" AND (a.feed_title ILIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR a.title ILIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.author, '') ILIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.summary, '') ILIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.content_html, '') ILIKE ")
+                        .push_bind(pattern.clone())
+                        .push(" OR COALESCE(a.full_text_html, '') ILIKE ")
+                        .push_bind(pattern)
+                        .push(" OR to_tsvector('simple', COALESCE(a.title, '') || ' ' || COALESCE(a.author, '') || ' ' || COALESCE(a.summary, '') || ' ' || COALESCE(a.content_html, '')) @@ plainto_tsquery('simple', ")
+                        .push_bind(search.clone())
+                        .push(") OR to_tsvector('simple', COALESCE(a.full_text_html, '')) @@ plainto_tsquery('simple', ")
+                        .push_bind(search)
+                        .push("))");
+                }
+                if let Some(after) = after {
+                    query
+                        .push(" AND feedloom_parse_timestamptz(a.published_at) >= feedloom_parse_timestamptz(")
+                        .push_bind(after)
+                        .push(")");
+                }
+                crate::search::append_pg_article_state_filter(&mut query, state)
+                    .map_err(|_| McpError::invalid_params("state must be unread, read, saved or all", None))?;
+                crate::search::append_pg_article_order(&mut query, sort)
+                    .map_err(|_| McpError::invalid_params("sort must be newest or oldest", None))?;
+                query
+                    .push(" LIMIT ")
+                    .push_bind(limit)
+                    .push(" OFFSET ")
+                    .push_bind(offset);
+                query
+                    .build_query_as::<ArticleSummary>()
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| database_error())?
+            }
+        }
+        .into_iter()
+        .map(|mut entry| {
+            entry.summary = entry.summary.map(|summary| html_to_text(&summary));
+            entry
+        })
+        .collect::<Vec<_>>();
+        to_json(&entries)
+    }
+
+    #[tool(
+        description = "Get an article's text and reading state by its ID. HTML is converted to text; external image URLs are not returned."
+    )]
+    async fn get_article(
+        &self,
+        Parameters(input): Parameters<GetArticleInput>,
+    ) -> Result<String, McpError> {
+        let article = db_fetch_optional!(
+            &self.pool,
+            StoredArticle,
+            "SELECT e.id, f.title AS feed_title, e.title, e.url, e.author, e.summary, COALESCE(ax.content_html, e.content_html) AS content_html, \
+             e.published_at, COALESCE(es.is_read, FALSE) AS is_read, COALESCE(es.is_saved, FALSE) AS is_saved \
+             FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id AND s.user_id = $1 \
+             JOIN feeds f ON f.id = e.feed_id LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
+             LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id WHERE e.id = $2 \
+             UNION ALL \
+             SELECT sa.entry_id, sa.feed_title, sa.title, sa.url, sa.author, sa.summary, COALESCE(sa.full_text_html, sa.content_html), \
+             sa.published_at, sa.is_read, TRUE FROM saved_articles sa WHERE sa.user_id = $3 AND sa.entry_id = $4 \
+             AND NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id JOIN subscriptions s ON s.feed_id = f.id \
+             AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) LIMIT 1",
+            self.user_id,
+            &input.entry_id,
+            self.user_id,
+            &input.entry_id,
+        )
+        .map_err(|_| database_error())?
+        .ok_or_else(|| McpError::invalid_params("Article not found in this account.", None))?;
+
+        let detail = ArticleDetail {
+            id: article.id,
+            feed_title: article.feed_title,
+            title: article.title,
+            url: article.url,
+            author: article.author,
+            summary: article.summary.map(|value| html_to_text(&value)),
+            content_text: article.content_html.map(|value| html_to_text(&value)),
+            published_at: article.published_at,
+            is_read: article.is_read,
+            is_saved: article.is_saved,
+        };
+        to_json(&detail)
+    }
+
+    #[tool(description = "Mark one of this account's subscribed articles as read or unread.")]
+    async fn set_article_read(
+        &self,
+        Parameters(input): Parameters<SetReadInput>,
+    ) -> Result<String, McpError> {
+        set_article_state(
+            &self.pool,
+            self.user_id,
+            &input.entry_id,
+            Some(input.is_read),
+            None,
+        )
+        .await
+    }
+
+    #[tool(description = "Save or unsave one of this account's subscribed articles.")]
+    async fn set_article_saved(
+        &self,
+        Parameters(input): Parameters<SetSavedInput>,
+    ) -> Result<String, McpError> {
+        set_article_state(
+            &self.pool,
+            self.user_id,
+            &input.entry_id,
+            None,
+            Some(input.is_saved),
+        )
+        .await
+    }
+}
+
+pub async fn run() -> Result<(), Box<dyn Error>> {
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let database_url =
+        env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://reader.db?mode=rwc".to_owned());
+    let pool = db::connect(&database_url, 2).await?;
+    let user_id = resolve_user_id(&pool).await?;
+
+    let server = FeedloomMcp { pool, user_id }.serve(stdio()).await?;
+    server.waiting().await?;
+    Ok(())
+}
+
+async fn resolve_user_id(pool: &DbPool) -> Result<i64, Box<dyn Error>> {
+    if let Ok(value) = env::var("FEEDLOOM_MCP_USER_ID") {
+        let user_id: i64 = value.parse()?;
+        let exists = db_fetch_optional_scalar!(
+            pool,
+            i64,
+            "SELECT id FROM users WHERE id = $1",
+            user_id,
+        )?;
+        return exists.ok_or_else(|| "FEEDLOOM_MCP_USER_ID does not match an account".into());
+    }
+
+    let users = db_fetch_all_scalar!(pool, i64, "SELECT id FROM users ORDER BY id LIMIT 2")?;
+    match users.as_slice() {
+        [user_id] => Ok(*user_id),
+        [] => Err("Sign in to the web app once before starting its MCP server".into()),
+        _ => Err("Set FEEDLOOM_MCP_USER_ID when the database has multiple accounts".into()),
+    }
+}
+
+async fn set_article_state(
+    pool: &DbPool,
+    user_id: i64,
+    entry_id: &str,
+    read: Option<bool>,
+    saved: Option<bool>,
+) -> Result<String, McpError> {
+    let mut tx = pool.begin().await.map_err(|_| database_error())?;
+    let live_state = db_fetch_optional!(
+        &mut tx,
+        (bool, bool),
+        "SELECT COALESCE(es.is_read, FALSE), COALESCE(es.is_saved, FALSE) FROM entries e \
+         JOIN subscriptions s ON s.feed_id = e.feed_id AND s.user_id = $1 \
+         LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id WHERE e.id = $2",
+        user_id,
+        entry_id,
+    )
+    .map_err(|_| database_error())?;
+    let snapshot_state = if live_state.is_none() {
+        db_fetch_optional!(
+            &mut tx,
+            (bool, bool),
+            "SELECT is_read, TRUE FROM saved_articles WHERE user_id = $1 AND entry_id = $2",
+            user_id,
+            entry_id,
+        )
+        .map_err(|_| database_error())?
+    } else {
+        None
+    };
+    let is_live = live_state.is_some();
+    let Some(current) = live_state.or(snapshot_state) else {
+        return Err(McpError::invalid_params(
+            "Article not found in this account.",
+            None,
+        ));
+    };
+    let next_read = read.unwrap_or(current.0);
+    let next_saved = saved.unwrap_or(current.1);
+    if is_live {
+        db_execute!(
+            &mut tx,
+            "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = excluded.is_read, is_saved = excluded.is_saved, updated_at = excluded.updated_at",
+            user_id,
+            entry_id,
+            next_read,
+            next_saved,
+            now(),
+        )
+        .map_err(|_| database_error())?;
+        if next_saved {
+            db_execute!(
+                &mut tx,
+                "INSERT INTO saved_articles (user_id, entry_id, feed_id, feed_url, feed_title, folder, guid, url, title, author, summary, content_html, full_text_html, published_at, is_read, saved_at) \
+                 SELECT s.user_id, e.id, e.feed_id, f.url, f.title, s.folder, e.guid, e.url, e.title, e.author, e.summary, e.content_html, ax.content_html, e.published_at, COALESCE(es.is_read, FALSE), $1 \
+                 FROM entries e JOIN feeds f ON f.id = e.feed_id JOIN subscriptions s ON s.feed_id = e.feed_id \
+                 LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                 LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
+                 WHERE s.user_id = $2 AND e.id = $3 AND COALESCE(es.is_saved, FALSE) = TRUE \
+                 ON CONFLICT(user_id, feed_url, guid) DO UPDATE SET entry_id = excluded.entry_id, feed_id = excluded.feed_id, feed_title = excluded.feed_title, folder = excluded.folder, url = excluded.url, title = excluded.title, author = excluded.author, summary = excluded.summary, content_html = excluded.content_html, full_text_html = excluded.full_text_html, published_at = excluded.published_at, is_read = excluded.is_read, saved_at = excluded.saved_at",
+                now(),
+                user_id,
+                entry_id,
+            )
+            .map_err(|_| database_error())?;
+        } else {
+            db_execute!(
+                &mut tx,
+                "DELETE FROM saved_articles WHERE user_id = $1 AND entry_id = $2",
+                user_id,
+                entry_id,
+            )
+            .map_err(|_| database_error())?;
+        }
+    } else if next_saved {
+        db_execute!(
+            &mut tx,
+            "UPDATE saved_articles SET is_read = $1 WHERE user_id = $2 AND entry_id = $3",
+            next_read,
+            user_id,
+            entry_id,
+        )
+        .map_err(|_| database_error())?;
+    } else {
+        db_execute!(
+            &mut tx,
+            "DELETE FROM saved_articles WHERE user_id = $1 AND entry_id = $2",
+            user_id,
+            entry_id,
+        )
+        .map_err(|_| database_error())?;
+    }
+
+    tx.commit().await.map_err(|_| database_error())?;
+    to_json(&serde_json::json!({
+        "entry_id": entry_id,
+        "is_read": next_read,
+        "is_saved": next_saved
+    }))
+}
+
+fn html_to_text(html: &str) -> String {
+    let safe_html = clean(html);
+    let mut text = String::with_capacity(safe_html.len());
+    let mut inside_tag = false;
+    for character in safe_html.chars() {
+        match character {
+            '<' => {
+                inside_tag = true;
+                text.push(' ');
+            }
+            '>' => {
+                inside_tag = false;
+                text.push(' ');
+            }
+            _ if !inside_tag => text.push(character),
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, McpError> {
+    serde_json::to_string_pretty(value)
+        .map_err(|_| McpError::internal_error("Could not encode the tool result.", None))
+}
+
+fn database_error() -> McpError {
+    McpError::internal_error("The RSS database query failed.", None)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn article_search_date_pagination_and_detail_include_extracted_text() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open in-memory SQLite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("apply migrations");
+        let db_pool = DbPool::Sqlite(pool);
+        let pool = db_pool.as_sqlite();
+        let user_id = sqlx::query(
+            "INSERT INTO users (issuer, subject, created_at) VALUES ('https://issuer.test', 'mcp-user', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert MCP test user")
+        .last_insert_rowid();
+        let feed_id = "mcp-feed";
+        sqlx::query("INSERT INTO feeds (id, url, title) VALUES (?, 'https://example.com/mcp.xml', 'MCP feed')")
+            .bind(feed_id)
+            .execute(pool)
+            .await
+            .expect("insert MCP test feed");
+        sqlx::query(
+            "INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES ('mcp-subscription', ?, ?, 'Inbox', 1)",
+        )
+        .bind(user_id)
+        .bind(feed_id)
+        .execute(pool)
+        .await
+        .expect("insert MCP test subscription");
+        let older_date = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        let newer_date = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        for (id, guid, title, published_at) in [
+            ("mcp-old", "old-guid", "Older article", older_date),
+            ("mcp-new", "new-guid", "Newer article", newer_date),
+        ] {
+            sqlx::query(
+                "INSERT INTO entries (id, feed_id, guid, title, published_at, created_at) VALUES (?, ?, ?, ?, ?, 1)",
+            )
+            .bind(id)
+            .bind(feed_id)
+            .bind(guid)
+            .bind(title)
+            .bind(published_at)
+            .execute(pool)
+            .await
+            .expect("insert MCP test article");
+        }
+        sqlx::query(
+            "INSERT INTO article_extractions (entry_id, content_html, fetched_at) VALUES ('mcp-old', '<p>mcpzebra extracted full story</p>', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert MCP extracted text");
+        sqlx::query(
+            "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) VALUES (?, 'mcp-old', 1, 0, 1)",
+        )
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("mark one MCP article read");
+        let server = FeedloomMcp {
+            pool: db_pool.clone(),
+            user_id,
+        };
+
+        let searched = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: Some("mcpzebra".to_owned()),
+                feed_id: None,
+                folder: None,
+                state: Some("all".to_owned()),
+                sort: None,
+                after: None,
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("search MCP article text");
+        let searched: serde_json::Value =
+            serde_json::from_str(&searched).expect("decode MCP results");
+        assert_eq!(searched.as_array().unwrap().len(), 1);
+        assert_eq!(searched[0]["id"], "mcp-old");
+
+        let after = (chrono::Utc::now() - chrono::Duration::hours(36)).to_rfc3339();
+        let dated = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: None,
+                feed_id: None,
+                folder: None,
+                state: Some("all".to_owned()),
+                sort: None,
+                after: Some(after),
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("filter MCP articles by date");
+        let dated: serde_json::Value = serde_json::from_str(&dated).expect("decode date results");
+        assert_eq!(dated.as_array().unwrap().len(), 1);
+        assert_eq!(dated[0]["id"], "mcp-new");
+
+        let paged = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: None,
+                feed_id: None,
+                folder: None,
+                state: Some("all".to_owned()),
+                sort: None,
+                after: None,
+                limit: Some(1),
+                offset: Some(1),
+            }))
+            .await
+            .expect("paginate MCP articles");
+        let paged: serde_json::Value = serde_json::from_str(&paged).expect("decode page");
+        assert_eq!(paged.as_array().unwrap().len(), 1);
+        assert_eq!(paged[0]["id"], "mcp-old");
+
+        let oldest_read = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: None,
+                feed_id: None,
+                folder: None,
+                state: Some("read".to_owned()),
+                sort: Some("oldest".to_owned()),
+                after: None,
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("filter and sort MCP read articles");
+        let oldest_read: serde_json::Value =
+            serde_json::from_str(&oldest_read).expect("decode read filter");
+        assert_eq!(oldest_read.as_array().unwrap().len(), 1);
+        assert_eq!(oldest_read[0]["id"], "mcp-old");
+
+        let detail = server
+            .get_article(Parameters(GetArticleInput {
+                entry_id: "mcp-old".to_owned(),
+            }))
+            .await
+            .expect("get MCP article detail");
+        let detail: serde_json::Value = serde_json::from_str(&detail).expect("decode MCP detail");
+        assert!(
+            detail["content_text"]
+                .as_str()
+                .unwrap()
+                .contains("mcpzebra")
+        );
+
+        let saved = server
+            .set_article_saved(Parameters(SetSavedInput {
+                entry_id: "mcp-old".to_owned(),
+                is_saved: true,
+            }))
+            .await
+            .expect("save article through MCP");
+        assert!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["is_saved"] == true);
+        db_execute!(
+            &server.pool,
+            "DELETE FROM subscriptions WHERE user_id = $1 AND feed_id = $2",
+            user_id,
+            feed_id
+        )
+        .expect("unfollow MCP test feed");
+        db_execute!(&server.pool, "DELETE FROM feeds WHERE id = $1", feed_id)
+            .expect("remove unshared MCP test feed");
+
+        let detached = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: None,
+                feed_id: None,
+                folder: None,
+                state: Some("saved".to_owned()),
+                sort: None,
+                after: None,
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("list saved detached MCP article");
+        let detached: serde_json::Value = serde_json::from_str(&detached).unwrap();
+        assert_eq!(detached.as_array().unwrap().len(), 1);
+        assert_eq!(detached[0]["id"], "mcp-old");
+        let detached_search = server
+            .list_articles(Parameters(ListArticlesInput {
+                query: Some("mcpzebra".to_owned()),
+                feed_id: None,
+                folder: None,
+                state: Some("saved".to_owned()),
+                sort: None,
+                after: None,
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("search detached saved article body");
+        let detached_search: serde_json::Value = serde_json::from_str(&detached_search).unwrap();
+        assert_eq!(detached_search.as_array().unwrap().len(), 1);
+        assert_eq!(detached_search[0]["id"], "mcp-old");
+        let detached_detail = server
+            .get_article(Parameters(GetArticleInput {
+                entry_id: "mcp-old".to_owned(),
+            }))
+            .await
+            .expect("read detached MCP article");
+        let detached_detail: serde_json::Value = serde_json::from_str(&detached_detail).unwrap();
+        assert!(
+            detached_detail["content_text"]
+                .as_str()
+                .unwrap()
+                .contains("mcpzebra")
+        );
+        server
+            .set_article_read(Parameters(SetReadInput {
+                entry_id: "mcp-old".to_owned(),
+                is_read: true,
+            }))
+            .await
+            .expect("change detached MCP article read state");
+
+        let other_user_id = sqlx::query(
+            "INSERT INTO users (issuer, subject, created_at) VALUES ('https://issuer.test', 'mcp-other', 1)",
+        )
+        .execute(server.pool.as_sqlite())
+        .await
+        .expect("insert other MCP account")
+        .last_insert_rowid();
+        let other_server = FeedloomMcp {
+            pool: server.pool.clone(),
+            user_id: other_user_id,
+        };
+        let other_saved = other_server
+            .list_articles(Parameters(ListArticlesInput {
+                query: None,
+                feed_id: None,
+                folder: None,
+                state: Some("saved".to_owned()),
+                sort: None,
+                after: None,
+                limit: Some(10),
+                offset: Some(0),
+            }))
+            .await
+            .expect("list another account saved articles");
+        let other_saved: serde_json::Value = serde_json::from_str(&other_saved).unwrap();
+        assert!(other_saved.as_array().unwrap().is_empty());
+    }
+}

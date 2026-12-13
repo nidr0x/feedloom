@@ -1,0 +1,153 @@
+export type Session = {
+  authenticated: boolean;
+  oidc_configured?: boolean;
+  user?: {
+    id?: number;
+    subject?: string;
+    name?: string;
+    email?: string;
+  };
+};
+
+export type Feed = {
+  id: string;
+  title: string;
+  url: string;
+  site_url?: string | null;
+  folder: string;
+  unread_count: number;
+  last_updated_at?: number | null;
+  last_attempted_at?: number | null;
+  next_attempt_at?: number | null;
+  last_error?: string | null;
+  layout_mode?: "compact" | "magazine" | "cards" | null;
+  layout_density?: "compact" | "comfortable" | null;
+};
+
+export type FeedViewPreference = {
+  layout_mode: "compact" | "magazine" | "cards";
+  layout_density: "compact" | "comfortable";
+};
+
+export type Preferences = {
+  theme: "light" | "dark";
+  external_images_enabled: boolean;
+  article_retention_days: 0 | 90 | 180 | 365;
+  keyboard_shortcuts_enabled: boolean;
+};
+
+export type Entry = {
+  id: string;
+  feed_id: string;
+  feed_title?: string;
+  title: string;
+  url?: string | null;
+  author?: string | null;
+  summary?: string | null;
+  content_html?: string | null;
+  full_text_html?: string | null;
+  published_at?: string | null;
+  is_read: boolean;
+  is_saved: boolean;
+};
+
+export type AccountBackup = {
+  version: 1;
+  exported_at: string;
+  preferences: Preferences;
+  subscriptions: Array<{
+    url: string;
+    title: string;
+    site_url?: string | null;
+    folder: string;
+    layout_mode?: FeedViewPreference["layout_mode"];
+    layout_density?: FeedViewPreference["layout_density"];
+  }>;
+  article_states: Array<{
+    feed_url: string;
+    guid: string;
+    is_read: boolean;
+    is_saved: boolean;
+  }>;
+  saved_articles?: Array<{
+    feed_url: string;
+    feed_title: string;
+    folder: string;
+    guid: string;
+    url?: string | null;
+    title: string;
+    author?: string | null;
+    summary?: string | null;
+    content_html?: string | null;
+    full_text_html?: string | null;
+    published_at?: string | null;
+    is_read: boolean;
+  }>;
+};
+
+export type BackupImportResult = {
+  subscriptions_added: number;
+  article_states_imported: number;
+  saved_articles_imported: number;
+  preferences_imported: boolean;
+};
+
+export type FeedCandidate = {
+  url: string;
+  title: string;
+  mime_type: string;
+};
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export async function api<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(path, {
+    ...init,
+    headers,
+    credentials: "same-origin",
+  });
+
+  if (!response.ok) {
+    let message = response.statusText;
+    try {
+      const body = (await response.json()) as { error?: string; message?: string };
+      message = body.error || body.message || message;
+    } catch {
+      // Some authentication and proxy errors are returned as plain text.
+    }
+    throw new ApiError(message || "The request could not be completed.", response.status);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+export function safeHttpUrl(value?: string | null): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:"
+      ? url.toString()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}

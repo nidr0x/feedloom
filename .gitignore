@@ -1,0 +1,46 @@
+# Local docs
+docs/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend / Node / Vite
+/frontend/node_modules/
+/frontend/dist/
+*.tsbuildinfo
+.vite/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local databases & backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+backups/
+/data/
+
+# Environment & secrets
+.env
+.env.*
+!/.env.example
+*.pem
+*.key
+
+# OS, editors & temporary files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.log
+tmp/
+.tmp/
