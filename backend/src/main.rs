@@ -2304,7 +2304,7 @@ async fn mutate_entry_state(
          JOIN subscriptions s ON s.feed_id = e.feed_id AND s.user_id = $1 \
          LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id WHERE e.id = $2", user_id, entry_id)?;
     let snapshot_state = if live_state.is_none() {
-        db_fetch_optional!(&mut *tx, (bool, bool), "SELECT is_read, 1 FROM saved_articles WHERE user_id = $1 AND entry_id = $2", user_id, entry_id)?
+        db_fetch_optional!(&mut *tx, (bool, bool), "SELECT is_read, TRUE FROM saved_articles WHERE user_id = $1 AND entry_id = $2", user_id, entry_id)?
     } else {
         None
     };
@@ -3343,12 +3343,12 @@ async fn persist_entries_in_connection(
          JOIN subscriptions s ON s.user_id = p.user_id AND s.feed_id = f.id WHERE f.id = $1 \
          ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = excluded.is_read, is_saved = excluded.is_saved, updated_at = excluded.updated_at", feed_id)?;
     db_execute!(&mut *tx, "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
-         SELECT sa.user_id, e.id, sa.is_read, 1, sa.saved_at FROM saved_articles sa \
+         SELECT sa.user_id, e.id, sa.is_read, TRUE, sa.saved_at FROM saved_articles sa \
          JOIN feeds f ON f.url = sa.feed_url JOIN entries e ON e.feed_id = f.id AND e.guid = sa.guid \
          JOIN subscriptions s ON s.user_id = sa.user_id AND s.feed_id = f.id WHERE f.id = $1 \
          ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = excluded.is_read, is_saved = TRUE, updated_at = excluded.updated_at", feed_id)?;
     db_execute!(&mut *tx, "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
-         SELECT m.user_id, e.id, 1, 0, m.updated_at FROM retention_read_markers m \
+         SELECT m.user_id, e.id, TRUE, FALSE, m.updated_at FROM retention_read_markers m \
          JOIN feeds f ON f.url = m.feed_url JOIN entries e ON e.feed_id = f.id AND e.guid = m.guid \
          JOIN subscriptions s ON s.user_id = m.user_id AND s.feed_id = f.id WHERE f.id = $1 \
          ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = TRUE, updated_at = excluded.updated_at \
@@ -3636,6 +3636,7 @@ async fn refresh_feed_content(
         Err(error) => Err(error),
     };
     if let Err(error) = result {
+        tracing::warn!(feed_id = %feed.id, reason = error.message, "Feed refresh failed");
         let local_delay = retry_delay_seconds(&feed.id, feed.consecutive_failures, poll_minutes);
         let retry_at = retry_at(attempted_at, local_delay, error.retry_after_seconds);
         let _ = db_execute!(pool, "UPDATE feeds SET last_error = $1, consecutive_failures = consecutive_failures + 1, next_attempt_at = $2 WHERE id = $3 AND refresh_lease_token = $4", "Could not fetch this feed. Will retry automatically.", retry_at, &feed.id, &lease_token);
@@ -3659,19 +3660,26 @@ async fn update_feed(
     attempted_at: i64,
     next_attempt_at: i64,
 ) -> Result<(), &'static str> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| "The feed could not be updated.")?;
+    let mut tx = pool.begin().await.map_err(|err| {
+        tracing::warn!(feed_id = %feed_id, error = %err, "Failed to update feed in database");
+        "The feed could not be updated."
+    })?;
     let updated = db_execute!(&mut tx, "UPDATE feeds SET title = $1, site_url = $2, etag = $3, last_modified = $4, fetched_at = $5, last_attempted_at = $6, next_attempt_at = $7, last_error = NULL, consecutive_failures = 0 WHERE id = $8 AND refresh_lease_token = $9", parsed.title, parsed.site_url, parsed.etag, parsed.last_modified, attempted_at, attempted_at, next_attempt_at, feed_id, lease_token)
-        .map_err(|_| "The feed could not be updated.")?;
+        .map_err(|err| {
+            tracing::warn!(feed_id = %feed_id, error = %err, "Failed to update feed in database");
+            "The feed could not be updated."
+        })?;
     if updated != 1 {
         return Err("The feed refresh lease expired.");
     }
     persist_entries_in_connection(&mut tx, feed_id, parsed.entries)
         .await
-        .map_err(|_| "The feed could not be updated.")?;
-    tx.commit()
-        .await
-        .map_err(|_| "The feed could not be updated.")
+        .map_err(|err| {
+            tracing::warn!(feed_id = %feed_id, error = %err, "Failed to update feed in database");
+            "The feed could not be updated."
+        })?;
+    tx.commit().await.map_err(|err| {
+        tracing::warn!(feed_id = %feed_id, error = %err, "Failed to update feed in database");
+        "The feed could not be updated."
+    })
 }
