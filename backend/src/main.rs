@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     error::Error,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -86,17 +87,20 @@ struct OidcContext {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 #[derive(Serialize)]
 struct ErrorBody {
-    error: &'static str,
+    error: Cow<'static, str>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 
     fn internal() -> Self {
@@ -148,6 +152,8 @@ struct FeedDto {
     last_attempted_at: Option<i64>,
     next_attempt_at: Option<i64>,
     last_error: Option<String>,
+    consecutive_failures: i64,
+    articles_per_week: i64,
     layout_mode: Option<String>,
     layout_density: Option<String>,
 }
@@ -221,6 +227,7 @@ struct PreferencesDto {
     external_images_enabled: bool,
     article_retention_days: i64,
     keyboard_shortcuts_enabled: bool,
+    feed_refresh_minutes: i64,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +238,8 @@ struct PreferencesInput {
     article_retention_days: i64,
     #[serde(default = "default_true")]
     keyboard_shortcuts_enabled: bool,
+    #[serde(default)]
+    feed_refresh_minutes: i64,
 }
 
 #[derive(Serialize, FromRow)]
@@ -286,6 +295,20 @@ struct RenameFolderInput {
     to: String,
 }
 
+#[derive(Deserialize)]
+struct RefreshFolderInput {
+    folder: String,
+}
+
+#[derive(Serialize)]
+struct RefreshFolderResult {
+    folder: String,
+    total: usize,
+    refreshed: usize,
+    skipped: usize,
+    failed: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BackupPreferences {
     theme: String,
@@ -294,6 +317,8 @@ struct BackupPreferences {
     article_retention_days: i64,
     #[serde(default = "default_true")]
     keyboard_shortcuts_enabled: bool,
+    #[serde(default)]
+    feed_refresh_minutes: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -433,14 +458,14 @@ enum FetchBody {
 
 #[derive(Debug)]
 struct FetchError {
-    message: &'static str,
+    message: String,
     retry_after_seconds: Option<u64>,
 }
 
 impl FetchError {
-    fn new(message: &'static str) -> Self {
+    fn new(message: impl Into<String>) -> Self {
         Self {
-            message,
+            message: message.into(),
             retry_after_seconds: None,
         }
     }
@@ -448,6 +473,12 @@ impl FetchError {
 
 impl From<&'static str> for FetchError {
     fn from(message: &'static str) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
         Self::new(message)
     }
 }
@@ -613,6 +644,7 @@ fn app_router(state: AppState) -> Router {
         )
         .route("/api/feeds/{feed_id}/refresh", post(refresh_feed))
         .route("/api/folders", axum::routing::patch(rename_folder))
+        .route("/api/folders/refresh", post(refresh_folder))
         .route("/api/entries", get(list_entries))
         .route("/api/entries/bulk", post(update_entries_bulk))
         .route("/api/entries/read-all", post(mark_all_read))
@@ -750,7 +782,7 @@ async fn get_preferences(
     let user = require_user(&state, &headers).await?;
     db_execute!(&state.pool, "INSERT INTO user_preferences (user_id) VALUES ($1) ON CONFLICT(user_id) DO NOTHING", user.id)
     .map_err(|_| ApiError::internal())?;
-    let preferences = db_fetch_one!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled FROM user_preferences WHERE user_id = $1", user.id)
+    let preferences = db_fetch_one!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes FROM user_preferences WHERE user_id = $1", user.id)
     .map_err(|_| ApiError::internal())?;
     Ok(Json(preferences))
 }
@@ -774,14 +806,24 @@ async fn save_preferences(
             "Article retention must be 0, 90, 180 or 365 days.",
         ));
     }
-    db_execute!(&state.pool, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, updated_at) VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, updated_at = excluded.updated_at", user.id, &input.theme, input.external_images_enabled, input.article_retention_days, input.keyboard_shortcuts_enabled, now())
+    if !is_valid_feed_refresh_minutes(input.feed_refresh_minutes) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Feed refresh interval is invalid.",
+        ));
+    }
+    db_execute!(&state.pool, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, feed_refresh_minutes = excluded.feed_refresh_minutes, updated_at = excluded.updated_at", user.id, &input.theme, input.external_images_enabled, input.article_retention_days, input.keyboard_shortcuts_enabled, input.feed_refresh_minutes, now())
     .map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(Json(PreferencesDto {
         theme: input.theme,
         external_images_enabled: input.external_images_enabled,
         article_retention_days: input.article_retention_days,
         keyboard_shortcuts_enabled: input.keyboard_shortcuts_enabled,
+        feed_refresh_minutes: input.feed_refresh_minutes,
     }))
 }
 
@@ -1112,25 +1154,77 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
+async fn fetch_user_feeds(
+    pool: &DbPool,
+    user_id: i64,
+    feed_id: Option<&str>,
+) -> Result<Vec<FeedDto>, sqlx::Error> {
+    let week_ago = now().saturating_sub(7 * 24 * 60 * 60);
+    match pool {
+        DbPool::Sqlite(sqlite_pool) => {
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "SELECT f.id, f.title, f.url, f.site_url, s.folder, \
+                 COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count, \
+                 f.fetched_at AS last_updated_at, f.last_attempted_at, f.next_attempt_at, \
+                 f.last_error, f.consecutive_failures, \
+                 COUNT(CASE WHEN (e.published_at IS NOT NULL AND datetime(e.published_at) IS NOT NULL AND datetime(e.published_at) >= datetime('now', '-7 days')) \
+                              OR (e.id IS NOT NULL AND (e.published_at IS NULL OR datetime(e.published_at) IS NULL) AND e.created_at >= ",
+            );
+            query.push_bind(week_ago);
+            query.push(
+                ") THEN 1 END) AS articles_per_week, \
+                 v.layout_mode, v.layout_density \
+                 FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
+                 LEFT JOIN entries e ON e.feed_id = f.id \
+                 LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                 LEFT JOIN feed_view_preferences v ON v.feed_id = f.id AND v.user_id = s.user_id \
+                 WHERE s.user_id = ",
+            );
+            query.push_bind(user_id);
+            if let Some(feed_id) = feed_id {
+                query.push(" AND f.id = ").push_bind(feed_id);
+            }
+            query.push(
+                " GROUP BY s.id, f.id, f.title, f.url, f.site_url, s.folder, f.fetched_at, f.last_attempted_at, f.next_attempt_at, f.last_error, f.consecutive_failures, v.layout_mode, v.layout_density \
+                 ORDER BY s.folder, f.title",
+            );
+            query.build_query_as::<FeedDto>().fetch_all(sqlite_pool).await
+        }
+        DbPool::Postgres(pg_pool) => {
+            let mut query = QueryBuilder::<Postgres>::new(
+                "SELECT f.id, f.title, f.url, f.site_url, s.folder, \
+                 COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count, \
+                 f.fetched_at AS last_updated_at, f.last_attempted_at, f.next_attempt_at, \
+                 f.last_error, f.consecutive_failures, \
+                 COUNT(CASE WHEN e.id IS NOT NULL AND COALESCE(feedloom_parse_timestamptz(e.published_at), to_timestamp(e.created_at)) >= NOW() - INTERVAL '7 days' THEN 1 END) AS articles_per_week, \
+                 v.layout_mode, v.layout_density \
+                 FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
+                 LEFT JOIN entries e ON e.feed_id = f.id \
+                 LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                 LEFT JOIN feed_view_preferences v ON v.feed_id = f.id AND v.user_id = s.user_id \
+                 WHERE s.user_id = ",
+            );
+            query.push_bind(user_id);
+            if let Some(feed_id) = feed_id {
+                query.push(" AND f.id = ").push_bind(feed_id);
+            }
+            query.push(
+                " GROUP BY s.id, f.id, f.title, f.url, f.site_url, s.folder, f.fetched_at, f.last_attempted_at, f.next_attempt_at, f.last_error, f.consecutive_failures, v.layout_mode, v.layout_density \
+                 ORDER BY s.folder, f.title",
+            );
+            query.build_query_as::<FeedDto>().fetch_all(pg_pool).await
+        }
+    }
+}
+
 async fn list_feeds(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<FeedDto>>, ApiError> {
     let user = require_user(&state, &headers).await?;
-    let feeds = db_fetch_all!(
-        &state.pool,
-        FeedDto,
-        "SELECT f.id, f.title, f.url, f.site_url, s.folder, COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count, \
-         f.fetched_at AS last_updated_at, f.last_attempted_at, f.next_attempt_at, f.last_error, v.layout_mode, v.layout_density \
-         FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
-         LEFT JOIN entries e ON e.feed_id = f.id \
-         LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
-         LEFT JOIN feed_view_preferences v ON v.feed_id = f.id AND v.user_id = s.user_id \
-         WHERE s.user_id = $1 GROUP BY s.id, f.id, f.title, f.url, f.site_url, s.folder, f.fetched_at, f.last_attempted_at, f.next_attempt_at, f.last_error, v.layout_mode, v.layout_density \
-         ORDER BY s.folder, f.title",
-        user.id,
-    )
-    .map_err(|_| ApiError::internal())?;
+    let feeds = fetch_user_feeds(&state.pool, user.id, None)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(Json(feeds))
 }
 
@@ -1311,12 +1405,7 @@ async fn add_feed(
     })?;
     let fetched = fetch_feed(&state.http, &url, None, None)
         .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "The feed could not be fetched or parsed.",
-            )
-        })?;
+        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error.message))?;
     let parsed = match fetched {
         FetchBody::Body(bytes, etag, last_modified, final_url) => {
             let final_url = final_url.to_string();
@@ -1337,24 +1426,25 @@ async fn add_feed(
         }
     };
     let folder = clean_folder(input.folder.as_deref().unwrap_or("Inbox"));
+    let poll_minutes = user_poll_minutes(&state.pool, user.id, state.poll_minutes)
+        .await
+        .unwrap_or(state.poll_minutes);
     let feed_id = upsert_feed(
         &state.pool,
         &url,
         &folder,
         user.id,
         parsed,
-        state.poll_minutes,
+        poll_minutes,
     )
     .await
     .map_err(|_| ApiError::internal())?;
-    let feed = db_fetch_one!(&state.pool, FeedDto, "SELECT f.id, f.title, f.url, f.site_url, s.folder, COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count, \
-         f.fetched_at AS last_updated_at, f.last_attempted_at, f.next_attempt_at, f.last_error, v.layout_mode, v.layout_density \
-         FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
-         LEFT JOIN entries e ON e.feed_id = f.id \
-         LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
-         LEFT JOIN feed_view_preferences v ON v.feed_id = f.id AND v.user_id = s.user_id \
-         WHERE s.user_id = $1 AND f.id = $2 GROUP BY s.id", user.id, feed_id)
-    .map_err(|_| ApiError::internal())?;
+    let feed = fetch_user_feeds(&state.pool, user.id, Some(&feed_id))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .into_iter()
+        .next()
+        .ok_or_else(ApiError::internal)?;
     Ok(Json(feed))
 }
 
@@ -1369,7 +1459,10 @@ async fn refresh_feed(
          JOIN subscriptions s ON s.feed_id = f.id WHERE f.id = $1 AND s.user_id = $2", &feed_id, user.id)
     .map_err(|_| ApiError::internal())?
     .ok_or(ApiError::new(StatusCode::NOT_FOUND, "Feed not found."))?;
-    refresh_feed_content(&state.pool, &state.http, &feed, state.poll_minutes)
+    let poll_minutes = effective_feed_poll_minutes(&state.pool, &feed.id, state.poll_minutes)
+        .await
+        .unwrap_or(state.poll_minutes);
+    refresh_feed_content(&state.pool, &state.http, &feed, poll_minutes)
         .await
         .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, message))?;
     Ok(StatusCode::NO_CONTENT)
@@ -1393,6 +1486,9 @@ async fn remove_feed(
     db_execute!(&mut tx, "DELETE FROM feeds WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE feed_id = $2)", &feed_id, &feed_id)
     .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1415,6 +1511,9 @@ async fn move_feed(
     db_execute!(&mut tx, "UPDATE saved_articles SET folder = (SELECT folder FROM subscriptions WHERE user_id = $1 AND feed_id = $2) WHERE user_id = $3 AND feed_id = $4", user.id, &feed_id, user.id, &feed_id)
         .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1437,9 +1536,70 @@ async fn rename_folder(
     db_execute!(&mut tx, "UPDATE saved_articles SET folder = $1 WHERE user_id = $2 AND folder = $3", &new_name, user.id, &old_name)
         .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(Json(
         serde_json::json!({"renamed": changed}),
     ))
+}
+
+async fn refresh_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<RefreshFolderInput>,
+) -> Result<Json<RefreshFolderResult>, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let folder = clean_folder(&input.folder);
+    let feeds = db_fetch_all!(
+        &state.pool,
+        FeedForPoll,
+        "SELECT f.id, f.url, f.etag, f.last_modified, f.consecutive_failures \
+         FROM feeds f \
+         JOIN subscriptions s ON s.feed_id = f.id \
+         WHERE s.user_id = $1 AND s.folder = $2 \
+         ORDER BY f.title, f.id",
+        user.id,
+        &folder
+    )
+    .map_err(|_| ApiError::internal())?;
+    if feeds.is_empty() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Folder not found."));
+    }
+    let total = feeds.len();
+    let mut refreshed = 0_usize;
+    let mut skipped = 0_usize;
+    let mut failed = 0_usize;
+    for batch in feeds.chunks(POLL_CONCURRENCY) {
+        let mut workers = tokio::task::JoinSet::new();
+        for feed in batch.iter().cloned() {
+            let pool = state.pool.clone();
+            let http = state.http.clone();
+            let default_poll_minutes = state.poll_minutes;
+            workers.spawn(async move {
+                let poll_minutes =
+                    effective_feed_poll_minutes(&pool, &feed.id, default_poll_minutes)
+                        .await
+                        .unwrap_or(default_poll_minutes);
+                refresh_feed_content(&pool, &http, &feed, poll_minutes).await
+            });
+        }
+        while let Some(result) = workers.join_next().await {
+            match result {
+                Ok(Ok(true)) => refreshed += 1,
+                Ok(Ok(false)) => skipped += 1,
+                Ok(Err(_)) | Err(_) => failed += 1,
+            }
+        }
+    }
+    Ok(Json(RefreshFolderResult {
+        folder,
+        total,
+        refreshed,
+        skipped,
+        failed,
+    }))
 }
 
 async fn list_entries(
@@ -1753,6 +1913,9 @@ async fn update_entries_bulk(
         }
     }
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1876,6 +2039,9 @@ async fn mark_all_read(
         }
     };
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(Json(serde_json::json!({"updated": updated})))
 }
 
@@ -1901,13 +2067,14 @@ async fn export_backup(
     let saved_articles = db_fetch_all!(&state.pool, BackupExportSavedArticle, "SELECT feed_url, feed_title, folder, guid, url, title, author, summary, content_html, full_text_html, published_at, is_read \
          FROM saved_articles WHERE user_id = $1 ORDER BY COALESCE(published_at, '') DESC, saved_at DESC", user.id)
     .map_err(|_| ApiError::internal())?;
-    let preferences = db_fetch_optional!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled FROM user_preferences WHERE user_id = $1", user.id)
+    let preferences = db_fetch_optional!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes FROM user_preferences WHERE user_id = $1", user.id)
     .map_err(|_| ApiError::internal())?
     .unwrap_or(PreferencesDto {
         theme: "light".to_owned(),
         external_images_enabled: true,
         article_retention_days: 0,
         keyboard_shortcuts_enabled: true,
+        feed_refresh_minutes: 0,
     });
     let backup = BackupDocument {
         version: 1,
@@ -1917,6 +2084,7 @@ async fn export_backup(
             external_images_enabled: preferences.external_images_enabled,
             article_retention_days: preferences.article_retention_days,
             keyboard_shortcuts_enabled: preferences.keyboard_shortcuts_enabled,
+            feed_refresh_minutes: preferences.feed_refresh_minutes,
         },
         subscriptions: subscriptions
             .into_iter()
@@ -1999,6 +2167,12 @@ async fn import_backup(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Backup retention setting is invalid.",
+        ));
+    }
+    if !is_valid_feed_refresh_minutes(backup.preferences.feed_refresh_minutes) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Backup feed refresh interval is invalid.",
         ));
     }
 
@@ -2134,7 +2308,14 @@ async fn import_backup(
 
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
     let mut subscriptions_added = 0_u64;
-    let poll_seconds = state.poll_minutes.saturating_mul(60).min(i64::MAX as u64) as i64;
+    let effective_poll_minutes = if backup.preferences.feed_refresh_minutes >= 5 {
+        backup.preferences.feed_refresh_minutes as u64
+    } else {
+        state.poll_minutes
+    };
+    let poll_seconds = effective_poll_minutes
+        .min((i64::MAX / 60) as u64)
+        .saturating_mul(60) as i64;
     for subscription in &backup.subscriptions {
         db_execute!(&mut tx, "INSERT INTO feeds (id, url, title, site_url, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(url) DO NOTHING", Uuid::new_v4().to_string(), &subscription.url, &subscription.title, &subscription.site_url, now().saturating_add(poll_seconds))
         .map_err(|_| ApiError::internal())?;
@@ -2152,8 +2333,8 @@ async fn import_backup(
         }
     }
 
-    db_execute!(&mut tx, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, updated_at) VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, updated_at = excluded.updated_at", user.id, &backup.preferences.theme, backup.preferences.external_images_enabled, backup.preferences.article_retention_days, backup.preferences.keyboard_shortcuts_enabled, now())
+    db_execute!(&mut tx, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, feed_refresh_minutes = excluded.feed_refresh_minutes, updated_at = excluded.updated_at", user.id, &backup.preferences.theme, backup.preferences.external_images_enabled, backup.preferences.article_retention_days, backup.preferences.keyboard_shortcuts_enabled, backup.preferences.feed_refresh_minutes, now())
     .map_err(|_| ApiError::internal())?;
 
     for article in &backup.saved_articles {
@@ -2266,6 +2447,9 @@ async fn import_backup(
             WHERE f.url = pending_entry_states.feed_url)", user.id)
     .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
+    reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+        .await
+        .map_err(|_| ApiError::internal())?;
 
     Ok(Json(serde_json::json!({
         "subscriptions_added": subscriptions_added,
@@ -2362,6 +2546,9 @@ async fn import_opml(
     let mut seen = std::collections::HashSet::new();
     let mut imported = 0_u64;
     let mut skipped = 0_u64;
+    let poll_minutes = user_poll_minutes(&state.pool, user.id, state.poll_minutes)
+        .await
+        .unwrap_or(state.poll_minutes);
     for (url, title, folder) in imports {
         let Ok(url) = validate_feed_url(&url) else {
             skipped += 1;
@@ -2381,7 +2568,7 @@ async fn import_opml(
             &url,
             &title,
             &folder,
-            state.poll_minutes,
+            poll_minutes,
         )
         .await
         {
@@ -2659,6 +2846,86 @@ fn default_true() -> bool {
     true
 }
 
+fn is_valid_feed_refresh_minutes(value: i64) -> bool {
+    matches!(value, 0 | 5 | 15 | 20 | 30 | 60 | 120 | 360 | 720 | 1440)
+}
+
+async fn user_poll_minutes(
+    pool: &DbPool,
+    user_id: i64,
+    default_poll_minutes: u64,
+) -> Result<u64, sqlx::Error> {
+    let configured = db_fetch_optional_scalar!(
+        pool,
+        i64,
+        "SELECT feed_refresh_minutes FROM user_preferences WHERE user_id = $1",
+        user_id
+    )?;
+    Ok(configured
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value >= 5)
+        .unwrap_or(default_poll_minutes))
+}
+
+async fn effective_feed_poll_minutes(
+    pool: &DbPool,
+    feed_id: &str,
+    default_poll_minutes: u64,
+) -> Result<u64, sqlx::Error> {
+    let default_minutes = default_poll_minutes.min(i64::MAX as u64) as i64;
+    let effective = db_fetch_scalar!(
+        pool,
+        i64,
+        "SELECT COALESCE(
+             MIN(CASE WHEN COALESCE(p.feed_refresh_minutes, 0) > 0 THEN p.feed_refresh_minutes ELSE $2 END),
+             $2
+         )
+         FROM subscriptions s
+         LEFT JOIN user_preferences p ON p.user_id = s.user_id
+         WHERE s.feed_id = $1",
+        feed_id,
+        default_minutes
+    )?;
+    Ok(u64::try_from(effective)
+        .ok()
+        .filter(|value| *value >= 5)
+        .unwrap_or(default_poll_minutes))
+}
+
+async fn reschedule_user_feeds(
+    pool: &DbPool,
+    user_id: i64,
+    default_poll_minutes: u64,
+) -> Result<(), sqlx::Error> {
+    let feeds: Vec<(String, Option<i64>, Option<i64>)> = db_fetch_all!(
+        pool,
+        _,
+        "SELECT f.id, f.last_attempted_at, f.fetched_at \
+         FROM feeds f \
+         JOIN subscriptions s ON s.feed_id = f.id \
+         WHERE s.user_id = $1 AND f.consecutive_failures = 0 AND f.last_error IS NULL",
+        user_id
+    )?;
+    let current = now();
+    for (feed_id, last_attempted_at, fetched_at) in feeds {
+        let effective_minutes =
+            effective_feed_poll_minutes(pool, &feed_id, default_poll_minutes).await?;
+        let poll_seconds = effective_minutes
+            .min((i64::MAX / 60) as u64)
+            .saturating_mul(60) as i64;
+        let base_at = last_attempted_at.or(fetched_at).unwrap_or(current);
+        let next_attempt_at = base_at.saturating_add(poll_seconds);
+        db_execute!(
+            pool,
+            "UPDATE feeds SET next_attempt_at = $1 \
+             WHERE id = $2 AND consecutive_failures = 0 AND last_error IS NULL",
+            next_attempt_at,
+            &feed_id
+        )?;
+    }
+    Ok(())
+}
+
 fn retry_delay_seconds(feed_id: &str, previous_failures: i64, poll_minutes: u64) -> u64 {
     let poll_seconds = poll_minutes.saturating_mul(60).min(i64::MAX as u64);
     let exponent = previous_failures.clamp(0, 30) as u32 + 1;
@@ -2789,16 +3056,51 @@ async fn pinned_client(url: &Url) -> Result<reqwest::Client, &'static str> {
     builder.build().map_err(|_| "http client setup failed")
 }
 
+fn describe_http_status(status: StatusCode) -> String {
+    let label = match status.canonical_reason() {
+        Some(reason) => format!("HTTP {} {}", status.as_u16(), reason),
+        None => format!("HTTP {}", status.as_u16()),
+    };
+    match status.as_u16() {
+        401 | 403 => format!("{label} (access denied or blocked by server)."),
+        404 | 410 => format!("{label} (feed URL not found)."),
+        429 => format!("{label} (rate limited)."),
+        500..=599 => format!("{label} (feed server error)."),
+        _ => format!("{label}."),
+    }
+}
+
+fn describe_reqwest_error(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "Request timed out."
+    } else if error.is_connect() {
+        "Could not connect to the feed server."
+    } else if error.is_body() || error.is_decode() {
+        "Failed while reading the feed response."
+    } else {
+        "Feed request failed."
+    }
+}
+
+fn describe_client_error(reason: &'static str) -> &'static str {
+    match reason {
+        "dns lookup failed" => "DNS lookup failed (domain could not be resolved).",
+        "non-public destination blocked" => "Blocked destination (non-public address).",
+        "invalid host" | "invalid port" => "Invalid feed URL.",
+        _ => "Could not prepare HTTP request.",
+    }
+}
+
 async fn fetch_feed(
     _base_client: &reqwest::Client,
     raw_url: &str,
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> Result<FetchBody, FetchError> {
-    let safe_url = validate_feed_url(raw_url).map_err(|_| "invalid feed URL")?;
-    let mut url = Url::parse(&safe_url).map_err(|_| "invalid feed URL")?;
+    let safe_url = validate_feed_url(raw_url).map_err(|_| "Invalid feed URL.")?;
+    let mut url = Url::parse(&safe_url).map_err(|_| "Invalid feed URL.")?;
     for hop in 0..=MAX_REDIRECTS {
-        let client = pinned_client(&url).await?;
+        let client = pinned_client(&url).await.map_err(describe_client_error)?;
         let mut request = client.get(url.clone());
         if hop == 0 {
             if let Some(value) = etag {
@@ -2808,21 +3110,24 @@ async fn fetch_feed(
                 request = request.header(reqwest::header::IF_MODIFIED_SINCE, value);
             }
         }
-        let mut response = request.send().await.map_err(|_| "feed request failed")?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|err| describe_reqwest_error(&err))?;
         if response.status() == StatusCode::NOT_MODIFIED {
             return Ok(FetchBody::NotModified);
         }
         if response.status().is_redirection() {
             if hop == MAX_REDIRECTS {
-                return Err("too many redirects".into());
+                return Err("Too many redirects.".into());
             }
             let location = response
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .ok_or("redirect without location")?;
-            url = url.join(location).map_err(|_| "invalid redirect URL")?;
-            validate_feed_url(url.as_str()).map_err(|_| "unsafe redirect URL")?;
+                .ok_or("Redirect response missing Location header.")?;
+            url = url.join(location).map_err(|_| "Invalid redirect URL.")?;
+            validate_feed_url(url.as_str()).map_err(|_| "Blocked redirect to an unsafe URL.")?;
             continue;
         }
         if !response.status().is_success() {
@@ -2839,7 +3144,7 @@ async fn fetch_feed(
                 None
             };
             return Err(FetchError {
-                message: "feed returned an unsuccessful status",
+                message: describe_http_status(response.status()),
                 retry_after_seconds,
             });
         }
@@ -2847,7 +3152,7 @@ async fn fetch_feed(
             .content_length()
             .is_some_and(|length| length as usize > MAX_FEED_BYTES)
         {
-            return Err("feed is too large".into());
+            return Err("Feed exceeds the 6 MB size limit.".into());
         }
         let response_etag = response
             .headers()
@@ -2860,15 +3165,19 @@ async fn fetch_feed(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "feed body failed")? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| describe_reqwest_error(&err))?
+        {
             if body.len() + chunk.len() > MAX_FEED_BYTES {
-                return Err("feed is too large".into());
+                return Err("Feed exceeds the 6 MB size limit.".into());
             }
             body.extend_from_slice(&chunk);
         }
         return Ok(FetchBody::Body(body, response_etag, response_modified, url));
     }
-    Err("redirect loop".into())
+    Err("Too many redirects.".into())
 }
 
 async fn fetch_resource(
@@ -3089,6 +3398,53 @@ fn extract_feed_media_image(entry: &feed_rs::model::Entry, base_uri: &str) -> Op
     None
 }
 
+fn extract_first_html_image(html: &str, base_uri: &str) -> Option<String> {
+    let decoded;
+    let fragment_source = if !html.contains('<') && html.contains("&lt;") {
+        decoded = html_escape::decode_html_entities(html);
+        decoded.as_ref()
+    } else {
+        html
+    };
+    let fragment = ScrapedHtml::parse_fragment(fragment_source);
+    let selector = Selector::parse("img[src]").ok()?;
+    let base = Url::parse(base_uri).ok();
+    let is_tiny = |val: Option<&str>| {
+        val.map(str::trim)
+            .is_some_and(|v| matches!(v, "0" | "1" | "2"))
+    };
+    for element in fragment.select(&selector) {
+        if is_tiny(element.value().attr("width")) || is_tiny(element.value().attr("height")) {
+            continue;
+        }
+        let Some(raw) = element
+            .value()
+            .attr("src")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let resolved = match base.as_ref() {
+            Some(base_url) => base_url.join(raw).ok().map(|u| u.to_string()),
+            None => Some(raw.to_owned()),
+        };
+        let Some(candidate) = resolved else {
+            continue;
+        };
+        let Some(safe) = safe_http_url(&candidate) else {
+            continue;
+        };
+        if Url::parse(&safe)
+            .ok()
+            .is_some_and(|url| !is_tracking_image_url(&url))
+        {
+            return Some(safe);
+        }
+    }
+    None
+}
+
 fn parse_feed_with_base_uri(
     bytes: &[u8],
     etag: Option<String>,
@@ -3175,11 +3531,18 @@ fn parse_feed_with_base_uri(
                     sanitize_feed_html(&body)
                 }
             });
-            if let Some(media_url) = extract_feed_media_image(&entry, base_uri) {
-                let has_img = content_html
-                    .as_deref()
-                    .is_some_and(|html| html.to_ascii_lowercase().contains("<img"));
-                if !has_img {
+            let lead_image = extract_feed_media_image(&entry, base_uri).or_else(|| {
+                entry
+                    .summary
+                    .as_ref()
+                    .and_then(|summary| extract_first_html_image(&summary.content, base_uri))
+            });
+            if let Some(media_url) = lead_image {
+                let encoded_url = html_escape::encode_double_quoted_attribute(&media_url);
+                let already_present = content_html.as_deref().is_some_and(|html| {
+                    html.contains(&media_url) || html.contains(encoded_url.as_ref())
+                });
+                if !already_present {
                     content_html = Some(prepend_lead_image(
                         content_html.as_deref().unwrap_or_default(),
                         &media_url,
@@ -3275,8 +3638,11 @@ fn sanitize_feed_html(html: &str) -> String {
 
 fn clean_feed_summary(value: &str) -> String {
     let decoded = html_escape::decode_html_entities(value);
-    let sanitized = ammonia::clean_text(decoded.as_ref());
-    let decoded = html_escape::decode_html_entities(&sanitized);
+    let stripped = HtmlBuilder::new()
+        .tags(std::collections::HashSet::new())
+        .clean(decoded.as_ref())
+        .to_string();
+    let decoded = html_escape::decode_html_entities(&stripped);
     decoded
         .as_ref()
         .split_whitespace()
@@ -3434,8 +3800,12 @@ async fn poll_loop(state: AppState) {
             for feed in batch.iter().cloned() {
                 let pool = state.pool.clone();
                 let http = state.http.clone();
-                let poll_minutes = state.poll_minutes;
+                let default_poll_minutes = state.poll_minutes;
                 workers.spawn(async move {
+                    let poll_minutes =
+                        effective_feed_poll_minutes(&pool, &feed.id, default_poll_minutes)
+                            .await
+                            .unwrap_or(default_poll_minutes);
                     if refresh_feed_content(&pool, &http, &feed, poll_minutes)
                         .await
                         .is_err()
@@ -3571,14 +3941,14 @@ async fn refresh_feed_content(
     http: &reqwest::Client,
     feed: &FeedForPoll,
     poll_minutes: u64,
-) -> Result<bool, &'static str> {
+) -> Result<bool, String> {
     let lease_token = Uuid::new_v4().to_string();
     let attempted_at = now();
     let lease_until = attempted_at.saturating_add(REFRESH_LEASE_SECONDS);
     let acquired =
         acquire_refresh_lease_at(pool, &feed.id, &lease_token, lease_until, attempted_at)
             .await
-            .map_err(|_| "The feed refresh lease could not be acquired.")?;
+            .map_err(|_| "The feed refresh lease could not be acquired.".to_owned())?;
     if !acquired {
         return Ok(false);
     }
@@ -3590,7 +3960,7 @@ async fn refresh_feed_content(
         Ok(result) if result == 1 => {}
         _ => {
             let _ = release_refresh_lease(pool, &feed.id, &lease_token).await;
-            return Err("The feed status could not be saved.");
+            return Err("The feed status could not be saved.".to_owned());
         }
     }
 
@@ -3629,23 +3999,23 @@ async fn refresh_feed_content(
                         .map_err(FetchError::from)
                 }
                 Err(_) => Err(FetchError::new(
-                    "The feed could not be fetched or parsed.",
+                    "Invalid or unsupported feed format (expected RSS, Atom, or JSON Feed).",
                 )),
             }
         }
         Err(error) => Err(error),
     };
     if let Err(error) = result {
-        tracing::warn!(feed_id = %feed.id, reason = error.message, "Feed refresh failed");
+        tracing::warn!(feed_id = %feed.id, reason = %error.message, "Feed refresh failed");
         let local_delay = retry_delay_seconds(&feed.id, feed.consecutive_failures, poll_minutes);
         let retry_at = retry_at(attempted_at, local_delay, error.retry_after_seconds);
-        let _ = db_execute!(pool, "UPDATE feeds SET last_error = $1, consecutive_failures = consecutive_failures + 1, next_attempt_at = $2 WHERE id = $3 AND refresh_lease_token = $4", "Could not fetch this feed. Will retry automatically.", retry_at, &feed.id, &lease_token);
+        let _ = db_execute!(pool, "UPDATE feeds SET last_error = $1, consecutive_failures = consecutive_failures + 1, next_attempt_at = $2 WHERE id = $3 AND refresh_lease_token = $4", &error.message, retry_at, &feed.id, &lease_token);
         let _ = release_refresh_lease(pool, &feed.id, &lease_token).await;
         return Err(error.message);
     }
     release_refresh_lease(pool, &feed.id, &lease_token)
         .await
-        .map_err(|_| "The feed refresh lease could not be released.")?;
+        .map_err(|_| "The feed refresh lease could not be released.".to_owned())?;
     Ok(true)
 }
 

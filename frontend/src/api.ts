@@ -20,6 +20,8 @@ export type Feed = {
   last_attempted_at?: number | null;
   next_attempt_at?: number | null;
   last_error?: string | null;
+  consecutive_failures?: number;
+  articles_per_week: number;
   layout_mode?: "compact" | "magazine" | "cards" | null;
   layout_density?: "compact" | "comfortable" | null;
 };
@@ -29,11 +31,22 @@ export type FeedViewPreference = {
   layout_density: "compact" | "comfortable";
 };
 
+export type FeedRefreshMinutes = 0 | 5 | 15 | 20 | 30 | 60 | 120 | 360 | 720 | 1440;
+
 export type Preferences = {
   theme: "light" | "dark";
   external_images_enabled: boolean;
   article_retention_days: 0 | 90 | 180 | 365;
   keyboard_shortcuts_enabled: boolean;
+  feed_refresh_minutes: FeedRefreshMinutes;
+};
+
+export type RefreshFolderResult = {
+  folder: string;
+  total: number;
+  refreshed: number;
+  skipped: number;
+  failed: number;
 };
 
 export type Entry = {

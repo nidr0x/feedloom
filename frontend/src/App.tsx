@@ -6,7 +6,7 @@ import {
   LayoutGrid, List, LoaderCircle, LogOut, Menu, Moon, Newspaper, Plus, RefreshCw, Rows3,
   Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, X,
 } from "lucide-react";
-import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Entry, type Feed, type FeedCandidate, type FeedViewPreference, type Preferences, type Session } from "./api";
+import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type Preferences, type RefreshFolderResult, type Session } from "./api";
 import { createTranslator, getInitialLocale, getLocaleMeta, LANGUAGES, saveLocale, type LocaleCode, type Translator } from "./i18n";
 
 type ViewKey = string;
@@ -335,6 +335,7 @@ function App() {
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [preferencesError, setPreferencesError] = useState("");
   const [refreshingFeed, setRefreshingFeed] = useState<string | null>(null);
+  const [refreshingFolder, setRefreshingFolder] = useState<string | null>(null);
   const [opmlPreview, setOpmlPreview] = useState<OpmlPreview | null>(null);
   const [opmlPreviewXml, setOpmlPreviewXml] = useState("");
   const [opmlFileName, setOpmlFileName] = useState("");
@@ -354,6 +355,7 @@ function App() {
   const [theme, setTheme] = useState<ThemeMode>(getSavedTheme);
   const [externalImagesEnabled, setExternalImagesEnabled] = useState(false);
   const [articleRetentionDays, setArticleRetentionDays] = useState<0 | 90 | 180 | 365>(0);
+  const [feedRefreshMinutes, setFeedRefreshMinutes] = useState<FeedRefreshMinutes>(0);
   const [keyboardShortcutsEnabled, setKeyboardShortcutsEnabled] = useState(true);
   const [fullTextBusyEntryId, setFullTextBusyEntryId] = useState<string | null>(null);
   const [fullTextError, setFullTextError] = useState<{ entryId: string; message: string } | null>(null);
@@ -401,6 +403,10 @@ function App() {
     ? activeView.slice("folder:".length)
     : undefined;
   const activeFeed = selectedFeedId ? feedsById.get(selectedFeedId) : undefined;
+  const activeFolderFeeds = activeFolderName
+    ? feeds.filter((feed) => feed.folder === activeFolderName)
+    : [];
+  const activeFolderErrorCount = activeFolderFeeds.filter((feed) => Boolean(feed.last_error)).length;
   const activeLayoutMode = activeFeed?.layout_mode || layoutMode;
   const activeLayoutDensity = activeFeed?.layout_density || layoutDensity;
   const filter: EntryFilter = activeFeed
@@ -477,6 +483,7 @@ function App() {
       setTheme(saved.theme);
       setExternalImagesEnabled(saved.external_images_enabled);
       setArticleRetentionDays(saved.article_retention_days);
+      setFeedRefreshMinutes(saved.feed_refresh_minutes);
       setKeyboardShortcutsEnabled(saved.keyboard_shortcuts_enabled);
       setPreferencesLoaded(true);
     } catch (error) {
@@ -501,8 +508,12 @@ function App() {
             method: "PUT",
             body: JSON.stringify(draft),
           });
+          const refreshIntervalChanged = confirmed?.feed_refresh_minutes !== saved.feed_refresh_minutes;
           confirmedPreferencesRef.current = saved;
           setPreferencesError("");
+          if (refreshIntervalChanged) {
+            void loadFeeds();
+          }
           if (preferenceDraftRef.current && JSON.stringify(preferenceDraftRef.current) !== JSON.stringify(saved)) {
             enqueuePreferenceSave();
           }
@@ -522,6 +533,7 @@ function App() {
     setTheme(next.theme);
     setExternalImagesEnabled(next.external_images_enabled);
     setArticleRetentionDays(next.article_retention_days);
+    setFeedRefreshMinutes(next.feed_refresh_minutes);
     setKeyboardShortcutsEnabled(next.keyboard_shortcuts_enabled);
     enqueuePreferenceSave();
   }, [enqueuePreferenceSave, preferencesLoaded]);
@@ -1184,6 +1196,43 @@ function App() {
     }
   };
 
+  const refreshFolder = async (folder: string) => {
+    if (refreshingFolder === folder) return;
+    const requestQueryKey = queryKey;
+    setRefreshingFolder(folder);
+    setPageNotice("");
+    try {
+      const result = await api<RefreshFolderResult>("/api/folders/refresh", {
+        method: "POST",
+        body: JSON.stringify({ folder }),
+      });
+      await loadFeeds();
+      if (queryKeyRef.current === requestQueryKey) {
+        await loadEntriesRef.current();
+      }
+      setPageNotice(
+        result.failed > 0
+          ? t("notice.folderRefreshedPartial", {
+              folder: result.folder,
+              refreshed: result.refreshed,
+              failed: result.failed,
+            })
+          : t("notice.folderRefreshed", {
+              folder: result.folder,
+              count: result.total,
+            }),
+      );
+    } catch (error) {
+      await loadFeeds();
+      if (queryKeyRef.current === requestQueryKey) {
+        await loadEntriesRef.current();
+      }
+      setPageNotice(error instanceof Error ? error.message : t("error.refreshFolder"));
+    } finally {
+      setRefreshingFolder(null);
+    }
+  };
+
   const confirmUnsubscribeFeed = async () => {
     if (!unsubscribingFeed || unsubscribeBusy) return;
     const targetFeed = unsubscribingFeed;
@@ -1567,7 +1616,7 @@ function App() {
         <section className="reading-grid">
           <div className="list-panel">
             <div className="list-heading">
-              <div><p className="eyebrow">{filter === "saved" ? t("list.eyebrowSaved") : activeFeed ? t("list.eyebrowFeed") : t("list.eyebrowReading")}</p><h1>{entryTitle}</h1></div>
+              <div><p className="eyebrow">{filter === "saved" ? t("list.eyebrowSaved") : activeFeed ? t("list.eyebrowFeed") : activeFolderName ? t("folder.eyebrow") : t("list.eyebrowReading")}</p><h1>{entryTitle}</h1></div>
               <div className="list-heading-actions">
                 <div className="view-switcher" role="group" aria-label={t("list.viewAria")}>
                   <button type="button" className={activeLayoutMode === "compact" ? "selected" : ""} aria-label={t("list.viewCompact")} title={t("list.viewCompact")} aria-pressed={activeLayoutMode === "compact"} onClick={() => updateLayoutMode("compact")}><List size={16} /></button>
@@ -1592,6 +1641,10 @@ function App() {
               <div className={"feed-health" + (activeFeed.last_error ? " has-error" : "")}>
                 <div className="feed-health-copy">
                   <span>{activeFeed.last_error ? t("feed.healthError") : activeFeed.last_updated_at ? t("feed.healthUpdated", { time: formatEpoch(activeFeed.last_updated_at, localeMeta.bcp47) }) : t("feed.healthPending")}</span>
+                  <span>{t("feed.articlesPerWeek", { count: activeFeed.articles_per_week })}</span>
+                  {(activeFeed.consecutive_failures ?? 0) > 1 && (
+                    <span>{t("feed.consecutiveFailures", { count: activeFeed.consecutive_failures ?? 0 })}</span>
+                  )}
                   {activeFeed.next_attempt_at && <span>{t("feed.nextAttempt", { time: formatEpoch(activeFeed.next_attempt_at, localeMeta.bcp47) })}</span>}
                   {activeFeed.last_error && <span className="feed-health-error">{activeFeed.last_error}</span>}
                 </div>
@@ -1605,6 +1658,25 @@ function App() {
                   </button>
                   <button className="button button-quiet feed-unsubscribe" type="button" disabled={unsubscribeBusy} onClick={() => setUnsubscribingFeed(activeFeed)}>
                     <Trash2 size={14} /> {t("feed.unsubscribe")}
+                  </button>
+                </div>
+              </div>
+            )}
+            {activeFolderName && !activeFeed && (
+              <div className={"feed-health" + (activeFolderErrorCount > 0 ? " has-error" : "")}>
+                <div className="feed-health-copy">
+                  <span>{t("folder.feedCount", { count: activeFolderFeeds.length })}</span>
+                  {activeFolderErrorCount > 0 && (
+                    <span className="feed-health-error">{t("folder.errorCount", { count: activeFolderErrorCount })}</span>
+                  )}
+                </div>
+                <div className="feed-health-actions">
+                  <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} onClick={() => void markAllRead({ folder: activeFolderName }, `“${activeFolderName}”`)}>
+                    <Check size={14} /> {t("feed.markRead")}
+                  </button>
+                  <button className="button button-quiet feed-refresh" type="button" disabled={refreshingFolder === activeFolderName || activeFolderFeeds.length === 0} onClick={() => void refreshFolder(activeFolderName)}>
+                    <RefreshCw className={refreshingFolder === activeFolderName ? "spin" : ""} size={14} />
+                    {refreshingFolder === activeFolderName ? t("folder.refreshing") : t("folder.refresh")}
                   </button>
                 </div>
               </div>
@@ -1967,6 +2039,28 @@ function App() {
                 </select>
               </div>
               <p className="settings-copy">{t("settings.retentionNote")}</p>
+              <div className="settings-control settings-retention-control">
+                <div><strong>{t("settings.refreshTitle")}</strong><span>{t("settings.refreshSub")}</span></div>
+                <select
+                  className="settings-select"
+                  aria-label={t("settings.refreshAria")}
+                  disabled={!preferencesLoaded || backupBusy}
+                  value={feedRefreshMinutes}
+                  onChange={(event) => updatePreference({ feed_refresh_minutes: Number(event.target.value) as FeedRefreshMinutes })}
+                >
+                  <option value={0}>{t("settings.refreshDefault")}</option>
+                  <option value={5}>{t("settings.refreshMinutes", { minutes: 5 })}</option>
+                  <option value={15}>{t("settings.refreshMinutes", { minutes: 15 })}</option>
+                  <option value={20}>{t("settings.refreshMinutes", { minutes: 20 })}</option>
+                  <option value={30}>{t("settings.refreshMinutes", { minutes: 30 })}</option>
+                  <option value={60}>{t("settings.refreshHours", { hours: 1 })}</option>
+                  <option value={120}>{t("settings.refreshHours", { hours: 2 })}</option>
+                  <option value={360}>{t("settings.refreshHours", { hours: 6 })}</option>
+                  <option value={720}>{t("settings.refreshHours", { hours: 12 })}</option>
+                  <option value={1440}>{t("settings.refreshHours", { hours: 24 })}</option>
+                </select>
+              </div>
+              <p className="settings-copy">{t("settings.refreshNote")}</p>
               <div className="settings-control">
                 <div><strong>{t("settings.shortcutsTitle")}</strong><span>{t("settings.shortcutsSub")}</span></div>
                 <button
