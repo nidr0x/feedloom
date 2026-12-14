@@ -485,7 +485,8 @@ async fn account_backup_restores_preferences_and_pending_article_states() {
         "theme": "dark",
         "external_images_enabled": false,
         "article_retention_days": 180,
-        "keyboard_shortcuts_enabled": false
+        "keyboard_shortcuts_enabled": false,
+        "feed_refresh_minutes": 60
     })
     .to_string();
     let saved_preferences = source
@@ -583,6 +584,13 @@ async fn account_backup_restores_preferences_and_pending_article_states() {
     .await
     .expect("read restored keyboard shortcut preference");
     assert!(!shortcuts);
+    let refresh_minutes: i64 =
+        sqlx::query_scalar("SELECT feed_refresh_minutes FROM user_preferences WHERE user_id = ?")
+            .bind(target_user)
+            .fetch_one(&target.pool)
+            .await
+            .expect("read restored feed refresh interval");
+    assert_eq!(refresh_minutes, 60);
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pending_entry_states WHERE user_id = ? AND feed_url = ? AND guid = 'archive-guid'",
     )
@@ -2210,13 +2218,484 @@ fn detects_database_kind_from_url() {
 
 #[test]
 fn postgres_migration_contains_no_sqlite_only_syntax() {
-    let sql = include_str!("../migrations_postgres/0001_init.sql");
-    for forbidden in ["AUTOINCREMENT", "fts5", "julianday", "sqlite_schema", "PRAGMA"] {
-        assert!(
-            !sql.contains(forbidden),
-            "PostgreSQL migration should not contain SQLite-only keyword `{forbidden}`"
-        );
+    let sql_init = include_str!("../migrations_postgres/0001_init.sql");
+    let sql_refresh = include_str!("../migrations_postgres/0002_feed_refresh_interval.sql");
+    for sql in [sql_init, sql_refresh] {
+        for forbidden in ["AUTOINCREMENT", "fts5", "julianday", "sqlite_schema", "PRAGMA"] {
+            assert!(
+                !sql.contains(forbidden),
+                "PostgreSQL migration should not contain SQLite-only keyword `{forbidden}`"
+            );
+        }
     }
-    assert!(sql.contains("CREATE OR REPLACE FUNCTION feedloom_parse_timestamptz"));
-    assert!(sql.contains("CREATE TABLE feed_view_preferences"));
+    assert!(sql_init.contains("CREATE OR REPLACE FUNCTION feedloom_parse_timestamptz"));
+    assert!(sql_init.contains("CREATE TABLE feed_view_preferences"));
+    assert!(sql_refresh.contains("ADD COLUMN feed_refresh_minutes"));
+}
+
+#[tokio::test]
+async fn feed_refresh_frequency_is_persisted_validated_and_reschedules_healthy_feeds() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "refresh-pref-owner").await;
+    let (other_user_id, _) = add_user(&env.pool, "refresh-pref-other").await;
+
+    let initial = env
+        .app
+        .clone()
+        .oneshot(request(Method::GET, "/api/preferences", &token, None))
+        .await
+        .expect("get initial preferences");
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_json: serde_json::Value = response_json(initial).await;
+    assert_eq!(initial_json["feed_refresh_minutes"], 0);
+
+    for invalid in [-5, 1, 7, 45] {
+        let body = serde_json::json!({
+            "theme": "light",
+            "external_images_enabled": true,
+            "article_retention_days": 0,
+            "keyboard_shortcuts_enabled": true,
+            "feed_refresh_minutes": invalid
+        })
+        .to_string();
+        let rejected = env
+            .app
+            .clone()
+            .oneshot(request(Method::PUT, "/api/preferences", &token, Some(body)))
+            .await
+            .expect("reject invalid feed_refresh_minutes");
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let healthy_feed = Uuid::new_v4().to_string();
+    let failing_feed = Uuid::new_v4().to_string();
+    let shared_feed = Uuid::new_v4().to_string();
+    let base_at = 1_700_000_000_i64;
+    for (feed_id, url, failures, error) in [
+        (&healthy_feed, "https://example.com/healthy.xml", 0_i64, None),
+        (
+            &failing_feed,
+            "https://example.com/failing.xml",
+            2_i64,
+            Some("Could not fetch this feed. Will retry automatically."),
+        ),
+        (&shared_feed, "https://example.com/shared.xml", 0_i64, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO feeds (id, url, title, fetched_at, last_attempted_at, next_attempt_at, consecutive_failures, last_error) \
+             VALUES (?, ?, 'Feed', ?, ?, ?, ?, ?)",
+        )
+        .bind(feed_id)
+        .bind(url)
+        .bind(base_at)
+        .bind(base_at)
+        .bind(base_at + 1200)
+        .bind(failures)
+        .bind(error)
+        .execute(&env.pool)
+        .await
+        .expect("insert test feed");
+        sqlx::query(
+            "INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES (?, ?, ?, 'Inbox', ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(feed_id)
+        .bind(base_at)
+        .execute(&env.pool)
+        .await
+        .expect("insert user subscription");
+    }
+    sqlx::query(
+        "INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES (?, ?, ?, 'Inbox', ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(other_user_id)
+    .bind(&shared_feed)
+    .bind(base_at)
+    .execute(&env.pool)
+    .await
+    .expect("insert other user subscription to shared feed");
+    sqlx::query(
+        "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, updated_at) \
+         VALUES (?, 'light', 1, 0, 1, 15, ?)",
+    )
+    .bind(other_user_id)
+    .bind(base_at)
+    .execute(&env.pool)
+    .await
+    .expect("set other user refresh preference");
+
+    let save_60 = serde_json::json!({
+        "theme": "light",
+        "external_images_enabled": true,
+        "article_retention_days": 0,
+        "keyboard_shortcuts_enabled": true,
+        "feed_refresh_minutes": 60
+    })
+    .to_string();
+    let saved = env
+        .app
+        .clone()
+        .oneshot(request(Method::PUT, "/api/preferences", &token, Some(save_60)))
+        .await
+        .expect("save 60 minute refresh interval");
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved_json: serde_json::Value = response_json(saved).await;
+    assert_eq!(saved_json["feed_refresh_minutes"], 60);
+
+    let healthy_next: i64 =
+        sqlx::query_scalar("SELECT next_attempt_at FROM feeds WHERE id = ?")
+            .bind(&healthy_feed)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read healthy feed next_attempt_at");
+    assert_eq!(healthy_next, base_at + 60 * 60);
+
+    let failing_next: i64 =
+        sqlx::query_scalar("SELECT next_attempt_at FROM feeds WHERE id = ?")
+            .bind(&failing_feed)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read failing feed next_attempt_at");
+    assert_eq!(
+        failing_next,
+        base_at + 1200,
+        "error backoff schedule must not be overwritten"
+    );
+
+    let shared_effective = effective_feed_poll_minutes(&env.db(), &shared_feed, 20)
+        .await
+        .expect("compute effective shared feed interval");
+    assert_eq!(
+        shared_effective, 15,
+        "shared feed should use shortest non-zero interval across subscribers"
+    );
+
+    let save_default = serde_json::json!({
+        "theme": "light",
+        "external_images_enabled": true,
+        "article_retention_days": 0,
+        "keyboard_shortcuts_enabled": true,
+        "feed_refresh_minutes": 0
+    })
+    .to_string();
+    let reset = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::PUT,
+            "/api/preferences",
+            &token,
+            Some(save_default),
+        ))
+        .await
+        .expect("reset refresh interval to server default");
+    assert_eq!(reset.status(), StatusCode::OK);
+
+    let healthy_effective = effective_feed_poll_minutes(&env.db(), &healthy_feed, 20)
+        .await
+        .expect("compute effective default interval");
+    assert_eq!(healthy_effective, 20);
+}
+
+#[tokio::test]
+async fn refresh_folder_is_account_scoped_and_reports_counts() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "folder-refresh-owner").await;
+    let (other_user_id, _) = add_user(&env.pool, "folder-refresh-other").await;
+
+    let missing = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/folders/refresh",
+            &token,
+            Some(r#"{"folder":"NonExistent"}"#.to_owned()),
+        ))
+        .await
+        .expect("request missing folder refresh");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let leased_feed = Uuid::new_v4().to_string();
+    let blocked_feed = Uuid::new_v4().to_string();
+    let other_folder_feed = Uuid::new_v4().to_string();
+    let other_user_feed = Uuid::new_v4().to_string();
+
+    for (feed_id, url) in [
+        (&leased_feed, "https://example.com/leased.xml"),
+        (&blocked_feed, "http://127.0.0.1:9/blocked.xml"),
+        (&other_folder_feed, "https://example.com/other-folder.xml"),
+        (&other_user_feed, "https://example.com/other-user.xml"),
+    ] {
+        sqlx::query("INSERT INTO feeds (id, url, title) VALUES (?, ?, 'Feed')")
+            .bind(feed_id)
+            .bind(url)
+            .execute(&env.pool)
+            .await
+            .expect("insert folder refresh feed");
+    }
+
+    for (uid, feed_id, folder) in [
+        (user_id, &leased_feed, "Tech"),
+        (user_id, &blocked_feed, "Tech"),
+        (user_id, &other_folder_feed, "News"),
+        (other_user_id, &other_user_feed, "Tech"),
+    ] {
+        sqlx::query(
+            "INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(uid)
+        .bind(feed_id)
+        .bind(folder)
+        .execute(&env.pool)
+        .await
+        .expect("insert folder refresh subscription");
+    }
+
+    let current = now();
+    assert!(
+        acquire_refresh_lease_at(&env.db(), &leased_feed, "active-lease", current + 300, current)
+            .await
+            .expect("hold lease on one feed")
+    );
+
+    let response = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/folders/refresh",
+            &token,
+            Some(r#"{"folder":"Tech"}"#.to_owned()),
+        ))
+        .await
+        .expect("refresh Tech folder");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response_json(response).await;
+    assert_eq!(body["folder"], "Tech");
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["refreshed"], 0);
+    assert_eq!(body["skipped"], 1);
+    assert_eq!(body["failed"], 1);
+
+    let other_folder_attempted: Option<i64> =
+        sqlx::query_scalar("SELECT last_attempted_at FROM feeds WHERE id = ?")
+            .bind(&other_folder_feed)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read other folder feed");
+    assert!(other_folder_attempted.is_none());
+
+    let other_user_attempted: Option<i64> =
+        sqlx::query_scalar("SELECT last_attempted_at FROM feeds WHERE id = ?")
+            .bind(&other_user_feed)
+            .fetch_one(&env.pool)
+            .await
+            .expect("read other user feed");
+    assert!(other_user_attempted.is_none());
+}
+
+#[tokio::test]
+async fn feed_refresh_errors_are_descriptive_and_persisted() {
+    assert_eq!(
+        describe_http_status(StatusCode::FORBIDDEN),
+        "HTTP 403 Forbidden (access denied or blocked by server)."
+    );
+    assert_eq!(
+        describe_http_status(StatusCode::NOT_FOUND),
+        "HTTP 404 Not Found (feed URL not found)."
+    );
+    assert_eq!(
+        describe_http_status(StatusCode::GONE),
+        "HTTP 410 Gone (feed URL not found)."
+    );
+    assert_eq!(
+        describe_http_status(StatusCode::TOO_MANY_REQUESTS),
+        "HTTP 429 Too Many Requests (rate limited)."
+    );
+    assert_eq!(
+        describe_http_status(StatusCode::BAD_GATEWAY),
+        "HTTP 502 Bad Gateway (feed server error)."
+    );
+    assert_eq!(
+        describe_http_status(StatusCode::IM_A_TEAPOT),
+        "HTTP 418 I'm a teapot."
+    );
+
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "descriptive-error-owner").await;
+    let feed_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO feeds (id, url, title) VALUES (?, 'http://127.0.0.1/blocked.xml', 'Blocked')")
+        .bind(&feed_id)
+        .execute(&env.pool)
+        .await
+        .expect("insert blocked feed");
+    sqlx::query("INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES (?, ?, ?, 'Inbox', 1)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(&feed_id)
+        .execute(&env.pool)
+        .await
+        .expect("insert subscription");
+
+    let refreshed = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            &format!("/api/feeds/{feed_id}/refresh"),
+            &token,
+            None,
+        ))
+        .await
+        .expect("refresh blocked feed");
+    assert_eq!(refreshed.status(), StatusCode::BAD_GATEWAY);
+    let body: serde_json::Value = response_json(refreshed).await;
+    assert_eq!(
+        body["error"],
+        "Blocked destination (non-public address)."
+    );
+
+    let feeds_res = env
+        .app
+        .clone()
+        .oneshot(request(Method::GET, "/api/feeds", &token, None))
+        .await
+        .expect("list feeds");
+    assert_eq!(feeds_res.status(), StatusCode::OK);
+    let feeds: Vec<serde_json::Value> = response_json(feeds_res).await;
+    assert_eq!(feeds.len(), 1);
+    assert_eq!(
+        feeds[0]["last_error"],
+        "Blocked destination (non-public address)."
+    );
+    assert_eq!(feeds[0]["consecutive_failures"], 1);
+}
+
+#[test]
+fn parse_feed_prepends_summary_featured_image_and_strips_summary_html() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Example Motor</title>
+    <link>https://example.com/</link>
+    <description>Cars</description>
+    <item>
+      <title>New SUV</title>
+      <link>https://example.com/new-suv</link>
+      <guid>https://example.com/new-suv</guid>
+      <description><![CDATA[<img width="875" height="492" src="https://cdn.example.com/featured.jpg" alt="Hero" /> Lead excerpt &amp; intro.]]></description>
+      <content:encoded><![CDATA[<p>First paragraph.</p><p><img src="https://cdn.example.com/body-photo.jpg" alt="Body" /></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Already Has Featured</title>
+      <link>https://example.com/already</link>
+      <guid>https://example.com/already</guid>
+      <description><![CDATA[<img src="https://cdn.example.com/featured-2.jpg" alt="Hero 2" /> Summary text.]]></description>
+      <content:encoded><![CDATA[<p><img src="https://cdn.example.com/featured-2.jpg" alt="Hero 2" /></p><p>Body text.</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+
+    let parsed = parse_feed_with_base_uri(
+        xml,
+        None,
+        None,
+        "https://example.com/feed.xml",
+        "https://example.com/feed.xml",
+    )
+    .expect("parse wordpress-style RSS feed");
+    assert_eq!(parsed.entries.len(), 2);
+
+    let first = &parsed.entries[0];
+    assert_eq!(first.summary.as_deref(), Some("Lead excerpt & intro."));
+    let first_html = first.content_html.as_deref().expect("first content_html");
+    let featured_pos = first_html
+        .find("https://cdn.example.com/featured.jpg")
+        .expect("featured image should be prepended");
+    let body_pos = first_html
+        .find("First paragraph.")
+        .expect("body text should remain");
+    assert!(featured_pos < body_pos);
+    assert!(first_html.contains("https://cdn.example.com/body-photo.jpg"));
+
+    let second = &parsed.entries[1];
+    assert_eq!(second.summary.as_deref(), Some("Summary text."));
+    let second_html = second.content_html.as_deref().expect("second content_html");
+    assert_eq!(
+        second_html
+            .matches("https://cdn.example.com/featured-2.jpg")
+            .count(),
+        1,
+        "featured image should not be duplicated when already present in content:encoded"
+    );
+}
+
+#[tokio::test]
+async fn list_feeds_reports_articles_published_in_last_week() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "weekly-stats-owner").await;
+    let feed_id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO feeds (id, url, title) VALUES (?, 'https://example.com/weekly.xml', 'Weekly')")
+        .bind(&feed_id)
+        .execute(&env.pool)
+        .await
+        .expect("insert feed");
+    sqlx::query("INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES (?, ?, ?, 'Inbox', 1)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(&feed_id)
+        .execute(&env.pool)
+        .await
+        .expect("insert subscription");
+
+    let current = now();
+    let one_day_ago = chrono::DateTime::<chrono::Utc>::from_timestamp(current - 24 * 60 * 60, 0)
+        .unwrap()
+        .to_rfc3339();
+    let five_days_ago =
+        chrono::DateTime::<chrono::Utc>::from_timestamp(current - 5 * 24 * 60 * 60, 0)
+            .unwrap()
+            .to_rfc3339();
+    let fourteen_days_ago =
+        chrono::DateTime::<chrono::Utc>::from_timestamp(current - 14 * 24 * 60 * 60, 0)
+            .unwrap()
+            .to_rfc3339();
+
+    for (idx, (published_at, created_at)) in [
+        (Some(one_day_ago), current),
+        (Some(five_days_ago), current),
+        (Some(fourteen_days_ago), current),
+        (None, current - 2 * 24 * 60 * 60),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO entries (id, feed_id, guid, title, published_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&feed_id)
+        .bind(format!("guid-{idx}"))
+        .bind(format!("Title {idx}"))
+        .bind(published_at)
+        .bind(created_at)
+        .execute(&env.pool)
+        .await
+        .expect("insert entry");
+    }
+
+    let response = env
+        .app
+        .clone()
+        .oneshot(request(Method::GET, "/api/feeds", &token, None))
+        .await
+        .expect("list feeds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let feeds: Vec<serde_json::Value> = response_json(response).await;
+    assert_eq!(feeds.len(), 1);
+    assert_eq!(feeds[0]["articles_per_week"], 3);
 }
