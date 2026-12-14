@@ -1728,6 +1728,43 @@ kbd {
 .mcp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 .mcp-actions .button { min-height: 30px; }
 .mcp-account-id { color: var(--text-muted); font-size: 11px; }
+.mcp-block-title { margin: 14px 0 4px; font-size: 12px; font-weight: 600; color: var(--text-primary); }
+.mcp-token-form { display: flex; gap: 8px; margin-top: 10px; }
+.mcp-token-form input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.mcp-token-form input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.mcp-token-created {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.mcp-token-created-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.mcp-token-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.mcp-token-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+}
+.mcp-token-meta { min-width: 0; display: grid; gap: 2px; }
+.mcp-token-meta strong { font-size: 12px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-token-meta span { font-size: 11px; color: var(--text-muted); }
+.mcp-token-meta code { font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .settings-note {
   margin: 10px 0 0;
   color: var(--text-muted);

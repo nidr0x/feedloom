@@ -40,6 +40,7 @@ use uuid::Uuid;
 mod db;
 #[allow(dead_code)]
 mod db_backup;
+mod mcp;
 mod search;
 
 use db::{
@@ -67,6 +68,11 @@ type OidcCoreClient = CoreClient<
     EndpointMaybeSet,
 >;
 
+type McpHttpService = rmcp::transport::streamable_http_server::StreamableHttpService<
+    mcp::FeedloomMcp,
+    rmcp::transport::streamable_http_server::session::never::NeverSessionManager,
+>;
+
 #[derive(Clone)]
 struct AppState {
     pool: DbPool,
@@ -76,6 +82,8 @@ struct AppState {
     public_origin: String,
     cookie_secure: bool,
     poll_minutes: u64,
+    mcp_remote_enabled: bool,
+    mcp_service: Arc<McpHttpService>,
 }
 
 struct OidcContext {
@@ -131,7 +139,39 @@ impl IntoResponse for ApiError {
 struct SessionInfo {
     authenticated: bool,
     oidc_configured: bool,
+    remote_mcp_enabled: bool,
+    remote_mcp_url: String,
     user: Option<SessionUser>,
+}
+
+#[derive(Serialize, FromRow)]
+struct McpTokenDto {
+    id: String,
+    name: String,
+    token_prefix: String,
+    created_at: i64,
+    last_used_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct CreateMcpTokenInput {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct CreatedMcpTokenDto {
+    id: String,
+    name: String,
+    token_prefix: String,
+    token: String,
+    created_at: i64,
+}
+
+#[derive(FromRow)]
+struct McpTokenAuthRow {
+    id: String,
+    user_id: i64,
+    last_used_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -570,6 +610,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value >= 5)
         .unwrap_or(20);
+    let mcp_remote_enabled =
+        parse_bool_setting(std::env::var("MCP_REMOTE_ENABLED").ok().as_deref(), true)
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+    let mcp_allowed_hosts_env = std::env::var("MCP_ALLOWED_HOSTS").ok();
+    let mcp_service = build_mcp_service(
+        pool.clone(),
+        &public_url,
+        mcp_allowed_hosts_env.as_deref(),
+    );
 
     let state = AppState {
         pool,
@@ -579,6 +628,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         public_origin,
         cookie_secure,
         poll_minutes,
+        mcp_remote_enabled,
+        mcp_service,
     };
 
     tokio::spawn(poll_loop(state.clone()));
@@ -659,6 +710,9 @@ fn app_router(state: AppState) -> Router {
         .route("/api/opml/import", post(import_opml))
         .route("/api/opml/preview", post(preview_opml))
         .route("/api/opml/export", get(export_opml))
+        .route("/api/mcp/tokens", get(list_mcp_tokens).post(create_mcp_token))
+        .route("/api/mcp/tokens/{token_id}", axum::routing::delete(revoke_mcp_token))
+        .route("/mcp", axum::routing::any(handle_remote_mcp))
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))
         .route("/auth/logout", post(logout))
@@ -768,11 +822,224 @@ async fn get_session(
     Ok(Json(SessionInfo {
         authenticated: user.is_some(),
         oidc_configured: state.oidc.is_some(),
+        remote_mcp_enabled: state.mcp_remote_enabled,
+        remote_mcp_url: format!("{}/mcp", state.public_origin),
         user: user.map(|user| SessionUser {
             id: user.id,
             subject: user.subject,
         }),
     }))
+}
+
+fn build_mcp_allowed_hosts(public_url: &Url, extra_hosts: Option<&str>) -> Vec<String> {
+    let mut hosts = vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    if let Some(host) = public_url.host_str() {
+        let normalized = host.trim_start_matches('[').trim_end_matches(']');
+        if !normalized.is_empty() && !hosts.iter().any(|existing| existing == normalized) {
+            hosts.push(normalized.to_owned());
+        }
+        if let Some(port) = public_url.port() {
+            let host_port = format!("{host}:{port}");
+            if !hosts.iter().any(|existing| existing == &host_port) {
+                hosts.push(host_port);
+            }
+        }
+    }
+    if let Some(raw) = extra_hosts {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !hosts.iter().any(|existing| existing == entry) {
+                hosts.push(entry.to_owned());
+            }
+        }
+    }
+    hosts
+}
+
+fn build_mcp_allowed_origins(public_url: &Url) -> Vec<String> {
+    if let (Some(host), Some(port)) = (public_url.host_str(), public_url.port_or_known_default()) {
+        vec![format!("{}://{host}:{port}", public_url.scheme())]
+    } else {
+        vec![public_url.origin().ascii_serialization()]
+    }
+}
+
+fn build_mcp_service(
+    pool: DbPool,
+    public_url: &Url,
+    extra_hosts: Option<&str>,
+) -> Arc<McpHttpService> {
+    Arc::new(mcp::streamable_http_service(
+        pool,
+        build_mcp_allowed_hosts(public_url, extra_hosts),
+        build_mcp_allowed_origins(public_url),
+    ))
+}
+
+async fn list_mcp_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<McpTokenDto>>, ApiError> {
+    let user = require_user(&state, &headers).await?;
+    let tokens = db_fetch_all!(
+        &state.pool,
+        McpTokenDto,
+        "SELECT id, name, token_prefix, created_at, last_used_at FROM mcp_tokens WHERE user_id = $1 ORDER BY created_at DESC",
+        user.id,
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(Json(tokens))
+}
+
+async fn create_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateMcpTokenInput>,
+) -> Result<(StatusCode, Json<CreatedMcpTokenDto>), ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let name = input.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Token name must be between 1 and 64 characters.",
+        ));
+    }
+
+    let existing_count = db_fetch_scalar!(
+        &state.pool,
+        i64,
+        "SELECT COUNT(*) FROM mcp_tokens WHERE user_id = $1",
+        user.id,
+    )
+    .map_err(|_| ApiError::internal())?;
+    if existing_count >= 20 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Maximum of 20 MCP tokens per account reached.",
+        ));
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let raw_token = format!("flm_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_prefix = raw_token.chars().take(12).collect::<String>();
+    let token_hash = session_hash(&raw_token);
+    let created_at = now();
+
+    db_execute!(
+        &state.pool,
+        "INSERT INTO mcp_tokens (id, user_id, name, token_prefix, token_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        &id,
+        user.id,
+        &name,
+        &token_prefix,
+        &token_hash,
+        created_at,
+    )
+    .map_err(|_| ApiError::internal())?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedMcpTokenDto {
+            id,
+            name,
+            token_prefix,
+            token: raw_token,
+            created_at,
+        }),
+    ))
+}
+
+async fn revoke_mcp_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let affected = db_execute!(
+        &state.pool,
+        "DELETE FROM mcp_tokens WHERE id = $1 AND user_id = $2",
+        &token_id,
+        user.id,
+    )
+    .map_err(|_| ApiError::internal())?;
+    if affected == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "MCP token not found."));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+fn mcp_unauthorized(error: Option<&str>) -> Response {
+    let header_value = match error {
+        Some(err) => format!("Bearer realm=\"Feedloom MCP\", error=\"{err}\""),
+        None => "Bearer realm=\"Feedloom MCP\"".to_owned(),
+    };
+    let mut response = ApiError::unauthorized().into_response();
+    if let Ok(value) = HeaderValue::from_str(&header_value) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
+}
+
+async fn handle_remote_mcp(
+    State(state): State<AppState>,
+    mut request: axum::extract::Request,
+) -> Response {
+    if !state.mcp_remote_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let Some(token) = extract_bearer_token(request.headers()) else {
+        return mcp_unauthorized(None);
+    };
+    let token_hash = session_hash(token);
+    let auth_row = match db_fetch_optional!(
+        &state.pool,
+        McpTokenAuthRow,
+        "SELECT id, user_id, last_used_at FROM mcp_tokens WHERE token_hash = $1",
+        &token_hash,
+    ) {
+        Ok(Some(row)) => row,
+        Ok(None) => return mcp_unauthorized(Some("invalid_token")),
+        Err(_) => return ApiError::internal().into_response(),
+    };
+
+    let current_time = now();
+    if auth_row
+        .last_used_at
+        .is_none_or(|last| current_time - last >= 60)
+    {
+        let _ = db_execute!(
+            &state.pool,
+            "UPDATE mcp_tokens SET last_used_at = $1 WHERE id = $2",
+            current_time,
+            &auth_row.id,
+        );
+    }
+
+    request
+        .extensions_mut()
+        .insert(mcp::McpUserId(auth_row.user_id));
+
+    let response = state.mcp_service.handle(request).await;
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, axum::body::Body::new(body))
 }
 
 async fn get_preferences(

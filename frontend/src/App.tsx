@@ -6,7 +6,7 @@ import {
   LayoutGrid, List, LoaderCircle, LogOut, Menu, Moon, Newspaper, Plus, RefreshCw, Rows3,
   Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, X,
 } from "lucide-react";
-import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type Preferences, type RefreshFolderResult, type Session } from "./api";
+import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
 import { createTranslator, getInitialLocale, getLocaleMeta, LANGUAGES, saveLocale, type LocaleCode, type Translator } from "./i18n";
 
 type ViewKey = string;
@@ -349,7 +349,17 @@ function App() {
   const articleScrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [mcpUrlCopied, setMcpUrlCopied] = useState(false);
+  const [mcpTokenCopied, setMcpTokenCopied] = useState(false);
+  const [mcpConfigCopied, setMcpConfigCopied] = useState(false);
   const [mcpCopyError, setMcpCopyError] = useState("");
+  const [mcpTokens, setMcpTokens] = useState<McpToken[]>([]);
+  const [mcpTokensLoaded, setMcpTokensLoaded] = useState(false);
+  const [mcpTokensError, setMcpTokensError] = useState("");
+  const [mcpTokenName, setMcpTokenName] = useState("");
+  const [mcpTokenBusy, setMcpTokenBusy] = useState(false);
+  const [mcpTokenFormError, setMcpTokenFormError] = useState("");
+  const [createdMcpToken, setCreatedMcpToken] = useState<CreatedMcpToken | null>(null);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(getSavedLayout);
   const [layoutDensity, setLayoutDensity] = useState<LayoutDensity>(getSavedDensity);
   const [theme, setTheme] = useState<ThemeMode>(getSavedTheme);
@@ -794,16 +804,75 @@ function App() {
     }
   }
 
-  async function copyMcpCommand() {
+  async function copyMcpValue(value: string, setCopied: (next: boolean) => void) {
     try {
-      await navigator.clipboard.writeText(MCP_SERVER_COMMAND);
+      await navigator.clipboard.writeText(value);
       setMcpCopyError("");
-      setMcpCopied(true);
-      window.setTimeout(() => setMcpCopied(false), 1800);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
     } catch {
       setMcpCopyError(t("settings.mcpCopyError"));
     }
   }
+
+  const loadMcpTokens = useCallback(async () => {
+    setMcpTokensError("");
+    try {
+      const tokens = await api<McpToken[]>("/api/mcp/tokens");
+      setMcpTokens(tokens);
+      setMcpTokensLoaded(true);
+    } catch (error) {
+      setMcpTokensError(error instanceof Error ? error.message : t("settings.mcpTokenLoadError"));
+    }
+  }, [t]);
+
+  async function createMcpToken(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = mcpTokenName.trim();
+    if (!trimmed) return;
+    setMcpTokenBusy(true);
+    setMcpTokenFormError("");
+    try {
+      const created = await api<CreatedMcpToken>("/api/mcp/tokens", {
+        method: "POST",
+        body: JSON.stringify({ name: trimmed }),
+      });
+      setCreatedMcpToken(created);
+      setMcpTokenName("");
+      setMcpTokens((current) => [
+        {
+          id: created.id,
+          name: created.name,
+          token_prefix: created.token_prefix,
+          created_at: created.created_at,
+          last_used_at: null,
+        },
+        ...current,
+      ]);
+      setMcpTokensLoaded(true);
+    } catch (error) {
+      setMcpTokenFormError(error instanceof Error ? error.message : t("settings.mcpTokenCreateError"));
+    } finally {
+      setMcpTokenBusy(false);
+    }
+  }
+
+  async function revokeMcpToken(tokenId: string) {
+    setMcpTokensError("");
+    try {
+      await api<void>(`/api/mcp/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
+      setMcpTokens((current) => current.filter((item) => item.id !== tokenId));
+      setCreatedMcpToken((current) => (current?.id === tokenId ? null : current));
+    } catch (error) {
+      setMcpTokensError(error instanceof Error ? error.message : t("settings.mcpTokenRevokeError"));
+    }
+  }
+
+  useEffect(() => {
+    if (settingsOpen && session?.authenticated && session.remote_mcp_enabled !== false) {
+      void loadMcpTokens();
+    }
+  }, [loadMcpTokens, session?.authenticated, session?.remote_mcp_enabled, settingsOpen]);
 
   useEffect(() => {
     document.documentElement.lang = localeMeta.bcp47;
@@ -2086,10 +2155,112 @@ function App() {
 
             <section className="settings-section" aria-labelledby="mcp-settings-title">
               <h3 id="mcp-settings-title">{t("settings.mcpTitle")}</h3>
+
+              <h4 className="mcp-block-title">{t("settings.mcpRemoteTitle")}</h4>
+              {session.remote_mcp_enabled === false ? (
+                <p className="settings-copy">{t("settings.mcpRemoteDisabled")}</p>
+              ) : (
+                <>
+                  <p className="settings-copy">{t("settings.mcpRemoteCopy")}</p>
+                  {(() => {
+                    const remoteMcpUrl = session.remote_mcp_url || `${window.location.origin}/mcp`;
+                    const configSnippet = createdMcpToken
+                      ? JSON.stringify(
+                          {
+                            mcpServers: {
+                              feedloom: {
+                                url: remoteMcpUrl,
+                                headers: {
+                                  Authorization: `Bearer ${createdMcpToken.token}`,
+                                },
+                              },
+                            },
+                          },
+                          null,
+                          2,
+                        )
+                      : "";
+                    return (
+                      <>
+                        <div className="mcp-command-row"><code>{remoteMcpUrl}</code></div>
+                        <div className="mcp-actions">
+                          <button className="button button-soft" type="button" onClick={() => void copyMcpValue(remoteMcpUrl, setMcpUrlCopied)}>
+                            {mcpUrlCopied ? <Check size={15} /> : <Copy size={15} />}
+                            {mcpUrlCopied ? t("settings.copied") : t("settings.mcpCopyUrl")}
+                          </button>
+                        </div>
+
+                        <form className="mcp-token-form" onSubmit={(event) => void createMcpToken(event)}>
+                          <input
+                            type="text"
+                            maxLength={64}
+                            placeholder={t("settings.mcpTokenLabelPlaceholder")}
+                            aria-label={t("settings.mcpTokenLabelPlaceholder")}
+                            value={mcpTokenName}
+                            onChange={(event) => setMcpTokenName(event.target.value)}
+                            disabled={mcpTokenBusy}
+                          />
+                          <button className="button button-primary" type="submit" disabled={mcpTokenBusy || !mcpTokenName.trim()}>
+                            {mcpTokenBusy ? t("settings.mcpCreatingToken") : t("settings.mcpCreateToken")}
+                          </button>
+                        </form>
+                        {mcpTokenFormError && <p className="field-error" role="alert">{mcpTokenFormError}</p>}
+
+                        {createdMcpToken && (
+                          <div className="mcp-token-created" role="status">
+                            <div className="mcp-token-created-head">
+                              <strong>{t("settings.mcpTokenCreatedTitle")}</strong>
+                              <button className="text-button" type="button" onClick={() => setCreatedMcpToken(null)}>{t("settings.mcpDismiss")}</button>
+                            </div>
+                            <div className="mcp-command-row"><code>{createdMcpToken.token}</code></div>
+                            <div className="mcp-actions">
+                              <button className="button button-soft" type="button" onClick={() => void copyMcpValue(createdMcpToken.token, setMcpTokenCopied)}>
+                                {mcpTokenCopied ? <Check size={15} /> : <Copy size={15} />}
+                                {mcpTokenCopied ? t("settings.copied") : t("settings.mcpCopyToken")}
+                              </button>
+                              <button className="button button-soft" type="button" onClick={() => void copyMcpValue(configSnippet, setMcpConfigCopied)}>
+                                {mcpConfigCopied ? <Check size={15} /> : <Copy size={15} />}
+                                {mcpConfigCopied ? t("settings.copied") : t("settings.mcpCopyConfig")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {mcpTokensError && <p className="field-error" role="status">{mcpTokensError}</p>}
+                        {mcpTokensLoaded && mcpTokens.length === 0 && (
+                          <p className="settings-note">{t("settings.mcpNoTokens")}</p>
+                        )}
+                        {mcpTokens.length > 0 && (
+                          <ul className="mcp-token-list">
+                            {mcpTokens.map((token) => (
+                              <li key={token.id} className="mcp-token-item">
+                                <div className="mcp-token-meta">
+                                  <strong>{token.name}</strong>
+                                  <span>
+                                    <code>{token.token_prefix}…</code> ·{" "}
+                                    {token.last_used_at
+                                      ? t("settings.mcpTokenLastUsed", { date: new Date(token.last_used_at * 1000).toLocaleDateString(localeMeta.bcp47) })
+                                      : t("settings.mcpTokenNeverUsed")}
+                                  </span>
+                                </div>
+                                <button className="button button-soft" type="button" onClick={() => void revokeMcpToken(token.id)}>
+                                  {t("settings.mcpRevoke")}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    );
+                  })()}
+                </>
+              )}
+
+              <h4 className="mcp-block-title">{t("settings.mcpLocalTitle")}</h4>
               <p className="settings-copy">{t("settings.mcpCopy")}</p>
               <div className="mcp-command-row"><code>{MCP_SERVER_COMMAND}</code></div>
               <div className="mcp-actions">
-                <button className="button button-soft" type="button" onClick={() => void copyMcpCommand()}>
+                <button className="button button-soft" type="button" onClick={() => void copyMcpValue(MCP_SERVER_COMMAND, setMcpCopied)}>
                   {mcpCopied ? <Check size={15} /> : <Copy size={15} />}
                   {mcpCopied ? t("settings.copied") : t("settings.copyCommand")}
                 </button>

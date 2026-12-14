@@ -1,12 +1,30 @@
 export type Session = {
   authenticated: boolean;
   oidc_configured?: boolean;
+  remote_mcp_enabled?: boolean;
+  remote_mcp_url?: string;
   user?: {
     id?: number;
     subject?: string;
     name?: string;
     email?: string;
   };
+};
+
+export type McpToken = {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_at: number;
+  last_used_at?: number | null;
+};
+
+export type CreatedMcpToken = {
+  id: string;
+  name: string;
+  token_prefix: string;
+  token: string;
+  created_at: number;
 };
 
 export type Feed = {

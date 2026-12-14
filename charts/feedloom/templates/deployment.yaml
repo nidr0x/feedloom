@@ -55,6 +55,8 @@ spec:
               value: {{ .Values.app.localAuthAllowRemote | quote }}
             - name: FEED_POLL_MINUTES
               value: {{ .Values.app.feedPollMinutes | quote }}
+            - name: MCP_REMOTE_ENABLED
+              value: {{ .Values.app.mcpRemoteEnabled | quote }}
             {{- if eq .Values.database.mode "postgres" }}
             {{- if .Values.database.postgres.existingSecret }}
             - name: DATABASE_URL

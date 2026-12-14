@@ -33,14 +33,19 @@ async fn test_environment() -> TestEnvironment {
         .redirect(Policy::none())
         .build()
         .expect("build HTTP client");
+    let public_url = Url::parse("http://localhost:5173").unwrap();
+    let db = DbPool::Sqlite(pool.clone());
+    let mcp_service = build_mcp_service(db.clone(), &public_url, None);
     let app = app_router(AppState {
-        pool: DbPool::Sqlite(pool.clone()),
+        pool: db,
         oidc: None,
         local_user_id: None,
         http,
         public_origin: "http://localhost:5173".to_owned(),
         cookie_secure: false,
         poll_minutes: 20,
+        mcp_remote_enabled: true,
+        mcp_service,
     });
     TestEnvironment { app, pool }
 }
@@ -79,6 +84,8 @@ async fn local_mode_authenticates_the_persistent_local_account_without_oidc() {
         .redirect(Policy::none())
         .build()
         .expect("build HTTP client");
+    let public_url = Url::parse("http://localhost:5173").unwrap();
+    let mcp_service = build_mcp_service(db.clone(), &public_url, None);
     let app = app_router(AppState {
         pool: db,
         oidc: None,
@@ -87,6 +94,8 @@ async fn local_mode_authenticates_the_persistent_local_account_without_oidc() {
         public_origin: "http://localhost:5173".to_owned(),
         cookie_secure: false,
         poll_minutes: 20,
+        mcp_remote_enabled: true,
+        mcp_service,
     });
 
     let session_response = app
@@ -2698,4 +2707,477 @@ async fn list_feeds_reports_articles_published_in_last_week() {
     let feeds: Vec<serde_json::Value> = response_json(response).await;
     assert_eq!(feeds.len(), 1);
     assert_eq!(feeds[0]["articles_per_week"], 3);
+}
+
+fn mcp_request(
+    token: Option<&str>,
+    host: &str,
+    origin: Option<&str>,
+    payload: serde_json::Value,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, host)
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    builder
+        .body(Body::from(payload.to_string()))
+        .expect("build MCP request")
+}
+
+#[tokio::test]
+async fn mcp_tokens_crud_is_account_scoped_and_validated() {
+    let env = test_environment().await;
+    let (_user_a, session_a) = add_user(&env.pool, "mcp-token-a").await;
+    let (_user_b, session_b) = add_user(&env.pool, "mcp-token-b").await;
+
+    let empty_name = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/mcp/tokens",
+            &session_a,
+            Some(serde_json::json!({ "name": "   " }).to_string()),
+        ))
+        .await
+        .expect("reject empty token name");
+    assert_eq!(empty_name.status(), StatusCode::BAD_REQUEST);
+
+    let too_long = "x".repeat(65);
+    let long_name = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/mcp/tokens",
+            &session_a,
+            Some(serde_json::json!({ "name": too_long }).to_string()),
+        ))
+        .await
+        .expect("reject long token name");
+    assert_eq!(long_name.status(), StatusCode::BAD_REQUEST);
+
+    let created_res = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/mcp/tokens",
+            &session_a,
+            Some(serde_json::json!({ "name": "Claude Desktop" }).to_string()),
+        ))
+        .await
+        .expect("create token");
+    assert_eq!(created_res.status(), StatusCode::CREATED);
+    let created: serde_json::Value = response_json(created_res).await;
+    let token_id = created["id"].as_str().unwrap().to_owned();
+    let raw_token = created["token"].as_str().unwrap().to_owned();
+    assert!(raw_token.starts_with("flm_"));
+    assert_eq!(created["name"], "Claude Desktop");
+    assert_eq!(created["token_prefix"], &raw_token[..12]);
+
+    let list_a_res = env
+        .app
+        .clone()
+        .oneshot(request(Method::GET, "/api/mcp/tokens", &session_a, None))
+        .await
+        .expect("list user A tokens");
+    assert_eq!(list_a_res.status(), StatusCode::OK);
+    let list_a: Vec<serde_json::Value> = response_json(list_a_res).await;
+    assert_eq!(list_a.len(), 1);
+    assert!(list_a[0].get("token").is_none());
+
+    let list_b_res = env
+        .app
+        .clone()
+        .oneshot(request(Method::GET, "/api/mcp/tokens", &session_b, None))
+        .await
+        .expect("list user B tokens");
+    let list_b: Vec<serde_json::Value> = response_json(list_b_res).await;
+    assert!(list_b.is_empty());
+
+    let delete_other = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            &format!("/api/mcp/tokens/{token_id}"),
+            &session_b,
+            None,
+        ))
+        .await
+        .expect("deny user B deleting user A token");
+    assert_eq!(delete_other.status(), StatusCode::NOT_FOUND);
+
+    let delete_own = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            &format!("/api/mcp/tokens/{token_id}"),
+            &session_a,
+            None,
+        ))
+        .await
+        .expect("revoke own token");
+    assert_eq!(delete_own.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn remote_mcp_streamable_http_authenticates_scopes_and_executes_tools() {
+    let env = test_environment().await;
+    let (user_a, session_a) = add_user(&env.pool, "remote-mcp-a").await;
+    let (user_b, session_b) = add_user(&env.pool, "remote-mcp-b").await;
+
+    let feed_a = subscribe(&env.pool, user_a, "https://example.com/a.xml", "Feed A").await;
+    let _feed_b = subscribe(&env.pool, user_b, "https://example.com/b.xml", "Feed B").await;
+    sqlx::query(
+        "INSERT INTO entries (id, feed_id, guid, title, summary, content_html, published_at, created_at) \
+         VALUES ('entry-a1', ?, 'guid-a1', 'Rust Remote MCP', '<p>Summary A1</p>', '<p>Full body A1</p>', '2026-12-14T10:00:00Z', 100)",
+    )
+    .bind(&feed_a)
+    .execute(&env.pool)
+    .await
+    .expect("insert entry for user A");
+
+    let missing_auth = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            None,
+            "localhost:5173",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }),
+        ))
+        .await
+        .expect("reject unauthenticated MCP request");
+    assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+    assert!(missing_auth.headers().contains_key(header::WWW_AUTHENTICATE));
+
+    let invalid_auth = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some("flm_invalid_token"),
+            "localhost:5173",
+            None,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("reject invalid MCP token");
+    assert_eq!(invalid_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let created_a: serde_json::Value = response_json(
+        env.app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/mcp/tokens",
+                &session_a,
+                Some(serde_json::json!({ "name": "Client A" }).to_string()),
+            ))
+            .await
+            .expect("create token A"),
+    )
+    .await;
+    let token_a_id = created_a["id"].as_str().unwrap().to_owned();
+    let token_a = created_a["token"].as_str().unwrap().to_owned();
+
+    let created_b: serde_json::Value = response_json(
+        env.app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/mcp/tokens",
+                &session_b,
+                Some(serde_json::json!({ "name": "Client B" }).to_string()),
+            ))
+            .await
+            .expect("create token B"),
+    )
+    .await;
+    let token_b = created_b["token"].as_str().unwrap().to_owned();
+
+    let init_res = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" }
+                }
+            }),
+        ))
+        .await
+        .expect("initialize MCP");
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let init_json: serde_json::Value = response_json(init_res).await;
+    assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+    let tools_res = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("list MCP tools");
+    assert_eq!(tools_res.status(), StatusCode::OK);
+    let tools_json: serde_json::Value = response_json(tools_res).await;
+    let tool_names: Vec<&str> = tools_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names.len(), 5);
+    for expected in [
+        "list_feeds",
+        "list_articles",
+        "get_article",
+        "set_article_read",
+        "set_article_saved",
+    ] {
+        assert!(tool_names.contains(&expected));
+    }
+
+    let feeds_res = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "list_feeds", "arguments": {} }
+            }),
+        ))
+        .await
+        .expect("call list_feeds");
+    assert_eq!(feeds_res.status(), StatusCode::OK);
+    let feeds_json: serde_json::Value = response_json(feeds_res).await;
+    let feeds_text = feeds_json["result"]["content"][0]["text"].as_str().unwrap();
+    let feeds: Vec<serde_json::Value> = serde_json::from_str(feeds_text).unwrap();
+    assert_eq!(feeds.len(), 1);
+    assert_eq!(feeds[0]["title"], "Feed A");
+
+    let user_b_articles: serde_json::Value = response_json(
+        env.app
+            .clone()
+            .oneshot(mcp_request(
+                Some(&token_b),
+                "localhost:5173",
+                None,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": { "state": "all" } }
+                }),
+            ))
+            .await
+            .expect("call list_articles as user B"),
+    )
+    .await;
+    let user_b_text = user_b_articles["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let user_b_list: Vec<serde_json::Value> = serde_json::from_str(user_b_text).unwrap();
+    assert!(user_b_list.is_empty());
+
+    let mark_read_res = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "set_article_read", "arguments": { "entry_id": "entry-a1", "is_read": true } }
+            }),
+        ))
+        .await
+        .expect("mark read via remote MCP");
+    assert_eq!(mark_read_res.status(), StatusCode::OK);
+
+    let mark_saved_res = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "set_article_saved", "arguments": { "entry_id": "entry-a1", "is_saved": true } }
+            }),
+        ))
+        .await
+        .expect("save via remote MCP");
+    assert_eq!(mark_saved_res.status(), StatusCode::OK);
+
+    let detail_json: serde_json::Value = response_json(
+        env.app
+            .clone()
+            .oneshot(mcp_request(
+                Some(&token_a),
+                "localhost:5173",
+                None,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": { "name": "get_article", "arguments": { "entry_id": "entry-a1" } }
+                }),
+            ))
+            .await
+            .expect("get article via remote MCP"),
+    )
+    .await;
+    let detail: serde_json::Value =
+        serde_json::from_str(detail_json["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(detail["is_read"], true);
+    assert_eq!(detail["is_saved"], true);
+    assert_eq!(detail["content_text"], "Full body A1");
+
+    let last_used: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM mcp_tokens WHERE id = ?")
+            .bind(&token_a_id)
+            .fetch_one(&env.pool)
+            .await
+            .expect("fetch last_used_at");
+    assert!(last_used.is_some());
+
+    let revoke_res = env
+        .app
+        .clone()
+        .oneshot(request(
+            Method::DELETE,
+            &format!("/api/mcp/tokens/{token_a_id}"),
+            &session_a,
+            None,
+        ))
+        .await
+        .expect("revoke token A");
+    assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+    let after_revoke = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&token_a),
+            "localhost:5173",
+            None,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("reject revoked token");
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn remote_mcp_respects_enabled_flag_and_host_origin_checks() {
+    let env = test_environment().await;
+    let (_user_id, session) = add_user(&env.pool, "mcp-sec-user").await;
+    let created: serde_json::Value = response_json(
+        env.app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/mcp/tokens",
+                &session,
+                Some(serde_json::json!({ "name": "Security Test" }).to_string()),
+            ))
+            .await
+            .expect("create token"),
+    )
+    .await;
+    let raw_token = created["token"].as_str().unwrap().to_owned();
+
+    let bad_host = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&raw_token),
+            "evil.example.com",
+            None,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("reject disallowed Host");
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+    let bad_origin = env
+        .app
+        .clone()
+        .oneshot(mcp_request(
+            Some(&raw_token),
+            "localhost:5173",
+            Some("https://evil.example.com"),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("reject disallowed Origin");
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    let public_url = Url::parse("http://localhost:5173").unwrap();
+    let db = DbPool::Sqlite(env.pool.clone());
+    let disabled_app = app_router(AppState {
+        pool: db.clone(),
+        oidc: None,
+        local_user_id: None,
+        http: reqwest::Client::builder().redirect(Policy::none()).build().unwrap(),
+        public_origin: "http://localhost:5173".to_owned(),
+        cookie_secure: false,
+        poll_minutes: 20,
+        mcp_remote_enabled: false,
+        mcp_service: build_mcp_service(db, &public_url, None),
+    });
+    let disabled_res = disabled_app
+        .oneshot(mcp_request(
+            Some(&raw_token),
+            "localhost:5173",
+            None,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        ))
+        .await
+        .expect("return 404 when remote MCP is disabled");
+    assert_eq!(disabled_res.status(), StatusCode::NOT_FOUND);
 }
