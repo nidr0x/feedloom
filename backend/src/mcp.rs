@@ -1,6 +1,7 @@
 use std::{
     env,
     error::Error,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,16 +12,62 @@ use crate::db::{
 use crate::search::build_fts_query;
 use ammonia::clean;
 use rmcp::{
-    ErrorData as McpError, ServiceExt, handler::server::wrapper::Parameters, schemars,
-    schemars::JsonSchema, tool, tool_router, transport::stdio,
+    ErrorData as McpError, RoleServer, ServiceExt,
+    handler::server::wrapper::Parameters,
+    schemars,
+    schemars::JsonSchema,
+    service::RequestContext,
+    tool, tool_router,
+    transport::{
+        stdio,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+            session::never::NeverSessionManager,
+        },
+    },
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Postgres, QueryBuilder, Sqlite};
 
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct McpUserId(pub i64);
+
 #[derive(Clone)]
-struct FeedloomMcp {
+pub struct FeedloomMcp {
     pool: DbPool,
-    user_id: i64,
+    fixed_user_id: Option<i64>,
+}
+
+impl FeedloomMcp {
+    #[allow(dead_code)]
+    pub fn new_stdio(pool: DbPool, user_id: i64) -> Self {
+        Self {
+            pool,
+            fixed_user_id: Some(user_id),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn new_http(pool: DbPool) -> Self {
+        Self {
+            pool,
+            fixed_user_id: None,
+        }
+    }
+
+    fn resolve_request_user_id(&self, ctx: &RequestContext<RoleServer>) -> Result<i64, McpError> {
+        if let Some(user_id) = self.fixed_user_id {
+            return Ok(user_id);
+        }
+        ctx.extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<McpUserId>())
+            .map(|auth| auth.0)
+            .ok_or_else(|| {
+                McpError::internal_error("Missing authenticated MCP account context.", None)
+            })
+    }
 }
 
 #[derive(Serialize, FromRow)]
@@ -119,7 +166,58 @@ struct SetSavedInput {
 #[tool_router(server_handler)]
 impl FeedloomMcp {
     #[tool(description = "List the RSS feeds subscribed by this account and their unread counts.")]
-    async fn list_feeds(&self) -> Result<String, McpError> {
+    async fn list_feeds(&self, ctx: RequestContext<RoleServer>) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.list_feeds_for_user(user_id).await
+    }
+
+    #[tool(
+        description = "List this account's articles with state (unread, read, saved or all), publication sort (newest or oldest), date and pagination filters; search titles, summaries and article bodies, including saved snapshots."
+    )]
+    async fn list_articles(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<ListArticlesInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.list_articles_for_user(user_id, input).await
+    }
+
+    #[tool(
+        description = "Get an article's text and reading state by its ID. HTML is converted to text; external image URLs are not returned."
+    )]
+    async fn get_article(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<GetArticleInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.get_article_for_user(user_id, input).await
+    }
+
+    #[tool(description = "Mark one of this account's subscribed articles as read or unread.")]
+    async fn set_article_read(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<SetReadInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.set_article_read_for_user(user_id, input).await
+    }
+
+    #[tool(description = "Save or unsave one of this account's subscribed articles.")]
+    async fn set_article_saved(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<SetSavedInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.set_article_saved_for_user(user_id, input).await
+    }
+}
+
+impl FeedloomMcp {
+    async fn list_feeds_for_user(&self, user_id: i64) -> Result<String, McpError> {
         let feeds = db_fetch_all!(
             &self.pool,
             FeedSummary,
@@ -129,18 +227,16 @@ impl FeedloomMcp {
              LEFT JOIN entries e ON e.feed_id = f.id \
              LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
              WHERE s.user_id = $1 GROUP BY s.id, f.id, f.title, f.url, s.folder ORDER BY s.folder, f.title",
-            self.user_id,
+            user_id,
         )
         .map_err(|_| database_error())?;
         to_json(&feeds)
     }
 
-    #[tool(
-        description = "List this account's articles with state (unread, read, saved or all), publication sort (newest or oldest), date and pagination filters; search titles, summaries and article bodies, including saved snapshots."
-    )]
-    async fn list_articles(
+    async fn list_articles_for_user(
         &self,
-        Parameters(input): Parameters<ListArticlesInput>,
+        user_id: i64,
+        input: ListArticlesInput,
     ) -> Result<String, McpError> {
         let limit = input.limit.unwrap_or(20).clamp(1, 100);
         let offset = input.offset.unwrap_or(0).clamp(0, 1_000_000_000);
@@ -181,7 +277,7 @@ impl FeedloomMcp {
                      ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.published_at, a.is_read, a.is_saved \
                      FROM article_rows a WHERE a.user_id = ",
                 );
-                query.push_bind(self.user_id);
+                query.push_bind(user_id);
                 if let Some(feed_id) = input.feed_id {
                     query.push(" AND a.feed_id = ").push_bind(feed_id);
                 }
@@ -251,7 +347,7 @@ impl FeedloomMcp {
                      ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.published_at, a.is_read, a.is_saved \
                      FROM article_rows a WHERE a.user_id = ",
                 );
-                query.push_bind(self.user_id);
+                query.push_bind(user_id);
                 if let Some(feed_id) = input.feed_id {
                     query.push(" AND a.feed_id = ").push_bind(feed_id);
                 }
@@ -310,12 +406,10 @@ impl FeedloomMcp {
         to_json(&entries)
     }
 
-    #[tool(
-        description = "Get an article's text and reading state by its ID. HTML is converted to text; external image URLs are not returned."
-    )]
-    async fn get_article(
+    async fn get_article_for_user(
         &self,
-        Parameters(input): Parameters<GetArticleInput>,
+        user_id: i64,
+        input: GetArticleInput,
     ) -> Result<String, McpError> {
         let article = db_fetch_optional!(
             &self.pool,
@@ -330,9 +424,9 @@ impl FeedloomMcp {
              sa.published_at, sa.is_read, TRUE FROM saved_articles sa WHERE sa.user_id = $3 AND sa.entry_id = $4 \
              AND NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id JOIN subscriptions s ON s.feed_id = f.id \
              AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) LIMIT 1",
-            self.user_id,
+            user_id,
             &input.entry_id,
-            self.user_id,
+            user_id,
             &input.entry_id,
         )
         .map_err(|_| database_error())?
@@ -353,14 +447,14 @@ impl FeedloomMcp {
         to_json(&detail)
     }
 
-    #[tool(description = "Mark one of this account's subscribed articles as read or unread.")]
-    async fn set_article_read(
+    async fn set_article_read_for_user(
         &self,
-        Parameters(input): Parameters<SetReadInput>,
+        user_id: i64,
+        input: SetReadInput,
     ) -> Result<String, McpError> {
         set_article_state(
             &self.pool,
-            self.user_id,
+            user_id,
             &input.entry_id,
             Some(input.is_read),
             None,
@@ -368,14 +462,14 @@ impl FeedloomMcp {
         .await
     }
 
-    #[tool(description = "Save or unsave one of this account's subscribed articles.")]
-    async fn set_article_saved(
+    async fn set_article_saved_for_user(
         &self,
-        Parameters(input): Parameters<SetSavedInput>,
+        user_id: i64,
+        input: SetSavedInput,
     ) -> Result<String, McpError> {
         set_article_state(
             &self.pool,
-            self.user_id,
+            user_id,
             &input.entry_id,
             None,
             Some(input.is_saved),
@@ -384,6 +478,26 @@ impl FeedloomMcp {
     }
 }
 
+#[allow(dead_code)]
+pub fn streamable_http_service(
+    pool: DbPool,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+) -> StreamableHttpService<FeedloomMcp, NeverSessionManager> {
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_allowed_hosts(allowed_hosts)
+        .with_allowed_origins(allowed_origins)
+        .enforce_origin_validation();
+    StreamableHttpService::new(
+        move || Ok(FeedloomMcp::new_http(pool.clone())),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    )
+}
+
+#[allow(dead_code)]
 pub async fn run() -> Result<(), Box<dyn Error>> {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
@@ -399,11 +513,12 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let pool = db::connect(&database_url, 2).await?;
     let user_id = resolve_user_id(&pool).await?;
 
-    let server = FeedloomMcp { pool, user_id }.serve(stdio()).await?;
+    let server = FeedloomMcp::new_stdio(pool, user_id).serve(stdio()).await?;
     server.waiting().await?;
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn resolve_user_id(pool: &DbPool) -> Result<i64, Box<dyn Error>> {
     if let Ok(value) = env::var("FEEDLOOM_MCP_USER_ID") {
         let user_id: i64 = value.parse()?;
@@ -634,22 +749,22 @@ mod tests {
         .execute(pool)
         .await
         .expect("mark one MCP article read");
-        let server = FeedloomMcp {
-            pool: db_pool.clone(),
-            user_id,
-        };
+        let server = FeedloomMcp::new_stdio(db_pool.clone(), user_id);
 
         let searched = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: Some("mcpzebra".to_owned()),
-                feed_id: None,
-                folder: None,
-                state: Some("all".to_owned()),
-                sort: None,
-                after: None,
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: Some("mcpzebra".to_owned()),
+                    feed_id: None,
+                    folder: None,
+                    state: Some("all".to_owned()),
+                    sort: None,
+                    after: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("search MCP article text");
         let searched: serde_json::Value =
@@ -659,16 +774,19 @@ mod tests {
 
         let after = (chrono::Utc::now() - chrono::Duration::hours(36)).to_rfc3339();
         let dated = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: None,
-                feed_id: None,
-                folder: None,
-                state: Some("all".to_owned()),
-                sort: None,
-                after: Some(after),
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: None,
+                    feed_id: None,
+                    folder: None,
+                    state: Some("all".to_owned()),
+                    sort: None,
+                    after: Some(after),
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("filter MCP articles by date");
         let dated: serde_json::Value = serde_json::from_str(&dated).expect("decode date results");
@@ -676,16 +794,19 @@ mod tests {
         assert_eq!(dated[0]["id"], "mcp-new");
 
         let paged = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: None,
-                feed_id: None,
-                folder: None,
-                state: Some("all".to_owned()),
-                sort: None,
-                after: None,
-                limit: Some(1),
-                offset: Some(1),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: None,
+                    feed_id: None,
+                    folder: None,
+                    state: Some("all".to_owned()),
+                    sort: None,
+                    after: None,
+                    limit: Some(1),
+                    offset: Some(1),
+                },
+            )
             .await
             .expect("paginate MCP articles");
         let paged: serde_json::Value = serde_json::from_str(&paged).expect("decode page");
@@ -693,16 +814,19 @@ mod tests {
         assert_eq!(paged[0]["id"], "mcp-old");
 
         let oldest_read = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: None,
-                feed_id: None,
-                folder: None,
-                state: Some("read".to_owned()),
-                sort: Some("oldest".to_owned()),
-                after: None,
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: None,
+                    feed_id: None,
+                    folder: None,
+                    state: Some("read".to_owned()),
+                    sort: Some("oldest".to_owned()),
+                    after: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("filter and sort MCP read articles");
         let oldest_read: serde_json::Value =
@@ -711,9 +835,12 @@ mod tests {
         assert_eq!(oldest_read[0]["id"], "mcp-old");
 
         let detail = server
-            .get_article(Parameters(GetArticleInput {
-                entry_id: "mcp-old".to_owned(),
-            }))
+            .get_article_for_user(
+                user_id,
+                GetArticleInput {
+                    entry_id: "mcp-old".to_owned(),
+                },
+            )
             .await
             .expect("get MCP article detail");
         let detail: serde_json::Value = serde_json::from_str(&detail).expect("decode MCP detail");
@@ -725,10 +852,13 @@ mod tests {
         );
 
         let saved = server
-            .set_article_saved(Parameters(SetSavedInput {
-                entry_id: "mcp-old".to_owned(),
-                is_saved: true,
-            }))
+            .set_article_saved_for_user(
+                user_id,
+                SetSavedInput {
+                    entry_id: "mcp-old".to_owned(),
+                    is_saved: true,
+                },
+            )
             .await
             .expect("save article through MCP");
         assert!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["is_saved"] == true);
@@ -743,41 +873,50 @@ mod tests {
             .expect("remove unshared MCP test feed");
 
         let detached = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: None,
-                feed_id: None,
-                folder: None,
-                state: Some("saved".to_owned()),
-                sort: None,
-                after: None,
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: None,
+                    feed_id: None,
+                    folder: None,
+                    state: Some("saved".to_owned()),
+                    sort: None,
+                    after: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("list saved detached MCP article");
         let detached: serde_json::Value = serde_json::from_str(&detached).unwrap();
         assert_eq!(detached.as_array().unwrap().len(), 1);
         assert_eq!(detached[0]["id"], "mcp-old");
         let detached_search = server
-            .list_articles(Parameters(ListArticlesInput {
-                query: Some("mcpzebra".to_owned()),
-                feed_id: None,
-                folder: None,
-                state: Some("saved".to_owned()),
-                sort: None,
-                after: None,
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                user_id,
+                ListArticlesInput {
+                    query: Some("mcpzebra".to_owned()),
+                    feed_id: None,
+                    folder: None,
+                    state: Some("saved".to_owned()),
+                    sort: None,
+                    after: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("search detached saved article body");
         let detached_search: serde_json::Value = serde_json::from_str(&detached_search).unwrap();
         assert_eq!(detached_search.as_array().unwrap().len(), 1);
         assert_eq!(detached_search[0]["id"], "mcp-old");
         let detached_detail = server
-            .get_article(Parameters(GetArticleInput {
-                entry_id: "mcp-old".to_owned(),
-            }))
+            .get_article_for_user(
+                user_id,
+                GetArticleInput {
+                    entry_id: "mcp-old".to_owned(),
+                },
+            )
             .await
             .expect("read detached MCP article");
         let detached_detail: serde_json::Value = serde_json::from_str(&detached_detail).unwrap();
@@ -788,10 +927,13 @@ mod tests {
                 .contains("mcpzebra")
         );
         server
-            .set_article_read(Parameters(SetReadInput {
-                entry_id: "mcp-old".to_owned(),
-                is_read: true,
-            }))
+            .set_article_read_for_user(
+                user_id,
+                SetReadInput {
+                    entry_id: "mcp-old".to_owned(),
+                    is_read: true,
+                },
+            )
             .await
             .expect("change detached MCP article read state");
 
@@ -802,21 +944,21 @@ mod tests {
         .await
         .expect("insert other MCP account")
         .last_insert_rowid();
-        let other_server = FeedloomMcp {
-            pool: server.pool.clone(),
-            user_id: other_user_id,
-        };
+        let other_server = FeedloomMcp::new_stdio(server.pool.clone(), other_user_id);
         let other_saved = other_server
-            .list_articles(Parameters(ListArticlesInput {
-                query: None,
-                feed_id: None,
-                folder: None,
-                state: Some("saved".to_owned()),
-                sort: None,
-                after: None,
-                limit: Some(10),
-                offset: Some(0),
-            }))
+            .list_articles_for_user(
+                other_user_id,
+                ListArticlesInput {
+                    query: None,
+                    feed_id: None,
+                    folder: None,
+                    state: Some("saved".to_owned()),
+                    sort: None,
+                    after: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
             .await
             .expect("list another account saved articles");
         let other_saved: serde_json::Value = serde_json::from_str(&other_saved).unwrap();

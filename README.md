@@ -2,7 +2,7 @@
 
 # Feedloom
 
-**A self-hosted, privacy-first Feedly clone for RSS, Atom, and JSON Feeds — built with Rust, Axum, React, SQLite/PostgreSQL, OIDC, and local MCP support.**
+**A self-hosted, privacy-first Feedly clone for RSS, Atom, and JSON Feeds — built with Rust, Axum, React, SQLite/PostgreSQL, OIDC, and local/remote MCP support.**
 
 <p>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white" />
@@ -52,7 +52,7 @@
 - **OPML & Account Backups** — OPML preview (new, duplicate, invalid URLs, and folders to create) + folder-preserving export, per-account JSON export/import in **Settings**, and `feedloom-db` for full SQLite `VACUUM INTO` snapshots.
 - **Saved Snapshots** — Bookmarked articles keep a full reading copy per account even after unsubscribing, and merge cleanly if you resubscribe later.
 - **Local & OIDC Authentication** — Instant single-account local mode by default, or optional Pocket ID OIDC via Authorization Code + PKCE.
-- **Local MCP Server (`stdio`)** — Query feeds, search full text, read articles, and toggle read/saved states directly from MCP-compatible AI clients.
+- **Local (`stdio`) & Remote (`Streamable HTTP`) MCP Server** — Query feeds, search full text, read articles, and toggle read/saved states directly from local or remote MCP-compatible AI clients with per-account Bearer tokens.
 
 ---
 
@@ -60,7 +60,7 @@
 
 | Component | Stack | Role |
 | :--- | :--- | :--- |
-| `backend/src/main.rs` | Rust, Axum, SQLx (SQLite + PostgreSQL) | HTTP API, OIDC/local auth, SSRF-safe fetcher, image proxy, background poller & retention |
+| `backend/src/main.rs` | Rust, Axum, SQLx (SQLite + PostgreSQL) | HTTP API, `/mcp` Streamable HTTP endpoint, OIDC/local auth, SSRF-safe fetcher, image proxy, background poller & retention |
 | `backend/src/bin/feedloom-mcp.rs` | `rmcp` (`stdio`) | Local MCP server sharing the SQLite or PostgreSQL database |
 | `backend/src/bin/feedloom-db.rs` | SQLite `VACUUM INTO` | Offline-safe database backup, integrity check, and restore CLI |
 | `frontend/` | React 19, TypeScript, Vite | SPA served from `frontend/dist` (proxied in dev mode) |
@@ -201,10 +201,35 @@ Copy `.env.example` to `.env` (or pass environment variables directly):
 | `OIDC_CLIENT_SECRET` | — | OIDC client secret |
 | `OIDC_REDIRECT_URI` | — | Exact OIDC callback URL (e.g. `https://feeds.example.com/auth/callback`) |
 | `FEED_POLL_MINUTES` | `20` | Minimum background poll interval in minutes (minimum `5`) |
+| `MCP_REMOTE_ENABLED` | `true` | Enable the authenticated Streamable HTTP `/mcp` endpoint |
+| `MCP_ALLOWED_HOSTS` | — | Optional comma-separated extra `Host` headers allowed on `/mcp` |
 
 ---
 
 ## MCP Server
+
+Feedloom supports both **Remote MCP (Streamable HTTP)** on `/mcp` and **Local MCP (`stdio`)** via `feedloom-mcp`.
+
+### Remote MCP (Streamable HTTP)
+
+Create a personal Bearer token in **Settings → MCP integration**, then point any Streamable HTTP MCP client at `https://your-feedloom-host/mcp`:
+
+```json
+{
+  "mcpServers": {
+    "feedloom": {
+      "url": "https://feeds.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer flm_your_token_here"
+      }
+    }
+  }
+}
+```
+
+Tokens are hashed with SHA-256 at rest, scoped to the account that created them, and can be revoked at any time from **Settings**.
+
+### Local MCP (`stdio`)
 
 `feedloom-mcp` exposes your feeds and articles over `stdio` without opening any network port. If the database has a single account, it is selected automatically; for multi-user setups, set `FEEDLOOM_MCP_USER_ID` (shown in **Settings**).
 
@@ -223,7 +248,7 @@ Copy `.env.example` to `.env` (or pass environment variables directly):
 }
 ```
 
-Available tools: `list_feeds`, `list_articles` (`state`: `unread` | `read` | `saved` | `all`, `sort`: `newest` | `oldest`), `get_article`, `mark_article_read`, and `save_article`.
+Available tools: `list_feeds`, `list_articles` (`state`: `unread` | `read` | `saved` | `all`, `sort`: `newest` | `oldest`), `get_article`, `set_article_read`, and `set_article_saved`.
 
 ---
 

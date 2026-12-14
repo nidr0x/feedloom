@@ -53,6 +53,7 @@ app:
   sessionCookieSecure: false
   localAuthAllowRemote: false
   feedPollMinutes: 20
+  mcpRemoteEnabled: true
 
 database:
   # Supported modes: "sqlite" or "postgres"
