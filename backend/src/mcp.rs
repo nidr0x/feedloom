@@ -163,6 +163,18 @@ struct SetSavedInput {
     is_saved: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UpdateFeedInput {
+    #[schemars(description = "Feed ID returned by list_feeds.")]
+    feed_id: String,
+    #[schemars(description = "New feed URL (must start with http:// or https://).")]
+    url: Option<String>,
+    #[schemars(description = "Optional new feed title.")]
+    title: Option<String>,
+    #[schemars(description = "Optional new folder name for this subscription.")]
+    folder: Option<String>,
+}
+
 #[tool_router(server_handler)]
 impl FeedloomMcp {
     #[tool(description = "List the RSS feeds subscribed by this account and their unread counts.")]
@@ -213,6 +225,18 @@ impl FeedloomMcp {
     ) -> Result<String, McpError> {
         let user_id = self.resolve_request_user_id(&ctx)?;
         self.set_article_saved_for_user(user_id, input).await
+    }
+
+    #[tool(
+        description = "Update a subscribed feed's URL, title, or folder for this account."
+    )]
+    async fn update_feed(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<UpdateFeedInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.update_feed_for_user(user_id, input).await
     }
 }
 
@@ -475,6 +499,98 @@ impl FeedloomMcp {
             Some(input.is_saved),
         )
         .await
+    }
+
+    async fn update_feed_for_user(
+        &self,
+        user_id: i64,
+        input: UpdateFeedInput,
+    ) -> Result<String, McpError> {
+        if input.url.is_none() && input.title.is_none() && input.folder.is_none() {
+            return Err(McpError::invalid_params(
+                "At least one of url, title, or folder must be provided.",
+                None,
+            ));
+        }
+
+        let subscribed = db_fetch_optional!(
+            &self.pool,
+            (i64,),
+            "SELECT 1 FROM subscriptions WHERE user_id = $1 AND feed_id = $2",
+            user_id,
+            &input.feed_id,
+        )
+        .map_err(|_| database_error())?;
+
+        if subscribed.is_none() {
+            return Err(McpError::invalid_params(
+                "Feed not found for this account.",
+                None,
+            ));
+        }
+
+        if let Some(ref raw_url) = input.url {
+            let trimmed = raw_url.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                return Err(McpError::invalid_params(
+                    "Feed URL must start with http:// or https://.",
+                    None,
+                ));
+            }
+            db_execute!(
+                &self.pool,
+                "UPDATE feeds SET url = $1, etag = NULL, last_modified = NULL, last_error = NULL, consecutive_failures = 0, next_attempt_at = 0 WHERE id = $2",
+                trimmed,
+                &input.feed_id,
+            )
+            .map_err(|_| database_error())?;
+        }
+
+        if let Some(ref raw_title) = input.title {
+            let trimmed = raw_title.trim();
+            if trimmed.is_empty() {
+                return Err(McpError::invalid_params(
+                    "Feed title cannot be empty.",
+                    None,
+                ));
+            }
+            db_execute!(
+                &self.pool,
+                "UPDATE feeds SET title = $1 WHERE id = $2",
+                trimmed,
+                &input.feed_id,
+            )
+            .map_err(|_| database_error())?;
+        }
+
+        if let Some(ref raw_folder) = input.folder {
+            let trimmed = raw_folder.trim();
+            db_execute!(
+                &self.pool,
+                "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND feed_id = $3",
+                trimmed,
+                user_id,
+                &input.feed_id,
+            )
+            .map_err(|_| database_error())?;
+        }
+
+        let updated = db_fetch_optional!(
+            &self.pool,
+            FeedSummary,
+            "SELECT f.id, f.title, f.url, s.folder, \
+             COUNT(CASE WHEN COALESCE(es.is_read, FALSE) = FALSE THEN 1 END) AS unread_count \
+             FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
+             LEFT JOIN entries e ON e.feed_id = f.id \
+             LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+             WHERE s.user_id = $1 AND f.id = $2 GROUP BY s.id, f.id, f.title, f.url, s.folder",
+            user_id,
+            &input.feed_id,
+        )
+        .map_err(|_| database_error())?
+        .ok_or_else(database_error)?;
+
+        to_json(&updated)
     }
 }
 
