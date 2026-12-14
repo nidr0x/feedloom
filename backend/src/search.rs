@@ -10,7 +10,7 @@ pub(crate) fn build_fts_query(value: &str) -> Option<String> {
 }
 
 pub(crate) fn append_article_state_filter(
-    query: &mut QueryBuilder<'_, Sqlite>,
+    query: &mut QueryBuilder<Sqlite>,
     state: &str,
 ) -> Result<(), ()> {
     match state {
@@ -30,7 +30,7 @@ pub(crate) fn append_article_state_filter(
 }
 
 pub(crate) fn append_article_order(
-    query: &mut QueryBuilder<'_, Sqlite>,
+    query: &mut QueryBuilder<Sqlite>,
     order: &str,
 ) -> Result<(), ()> {
     match order {
@@ -49,7 +49,7 @@ pub(crate) fn append_article_order(
 
 #[allow(dead_code)]
 pub(crate) fn append_pg_article_state_filter(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     state: &str,
 ) -> Result<(), ()> {
     match state {
@@ -70,7 +70,7 @@ pub(crate) fn append_pg_article_state_filter(
 
 #[allow(dead_code)]
 pub(crate) fn append_pg_article_order(
-    query: &mut QueryBuilder<'_, Postgres>,
+    query: &mut QueryBuilder<Postgres>,
     order: &str,
 ) -> Result<(), ()> {
     match order {
