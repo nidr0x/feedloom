@@ -2,8 +2,8 @@ apiVersion: v2
 name: feedloom
 description: Self-hosted, privacy-first RSS, Atom, and JSON Feed reader
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/nidr0x/feedloom
 sources:
   - https://github.com/nidr0x/feedloom
