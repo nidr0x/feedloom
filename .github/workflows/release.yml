@@ -69,12 +69,22 @@ jobs:
         run: helm lint charts/feedloom
 
       - name: Log in to GitHub Container Registry (OCI)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           HELM_REGISTRY_USER: ${{ github.actor }}
           HELM_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$HELM_REGISTRY_PASSWORD" | helm registry login ghcr.io -u "$HELM_REGISTRY_USER" --password-stdin
 
       - name: Package and push Helm chart
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          helm package charts/feedloom
-          helm push feedloom-*.tgz oci://ghcr.io/${{ github.repository_owner }}/charts
+          VERSION="${GITHUB_REF_NAME#v}"
+          helm package charts/feedloom --version "$VERSION" --app-version "$VERSION"
+          for attempt in 1 2 3; do
+            if helm push "feedloom-${VERSION}.tgz" oci://ghcr.io/${{ github.repository_owner }}/charts; then
+              exit 0
+            fi
+            echo "Helm push failed (attempt $attempt/3), retrying in 5s..."
+            sleep 5
+          done
+          exit 1
