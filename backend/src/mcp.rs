@@ -122,6 +122,12 @@ struct ArticleDetail {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteFeedInput {
+    #[schemars(description = "Feed ID returned by list_feeds.")]
+    feed_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ListArticlesInput {
     #[schemars(
         description = "Optional full-text search across titles, authors, summaries and article text."
@@ -237,6 +243,16 @@ impl FeedloomMcp {
     ) -> Result<String, McpError> {
         let user_id = self.resolve_request_user_id(&ctx)?;
         self.update_feed_for_user(user_id, input).await
+    }
+
+    #[tool(description = "Unsubscribe from and delete a subscribed feed for this account.")]
+    async fn delete_feed(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<DeleteFeedInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.delete_feed_for_user(user_id, input).await
     }
 }
 
@@ -591,6 +607,39 @@ impl FeedloomMcp {
         .ok_or_else(database_error)?;
 
         to_json(&updated)
+    }
+
+    async fn delete_feed_for_user(
+        &self,
+        user_id: i64,
+        input: DeleteFeedInput,
+    ) -> Result<String, McpError> {
+        let deleted = db_execute!(
+            &self.pool,
+            "DELETE FROM subscriptions WHERE user_id = $1 AND feed_id = $2",
+            user_id,
+            &input.feed_id,
+        )
+        .map_err(|_| database_error())?;
+
+        if deleted == 0 {
+            return Err(McpError::invalid_params(
+                "Feed not found for this account.",
+                None,
+            ));
+        }
+
+        db_execute!(
+            &self.pool,
+            "DELETE FROM feeds WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE feed_id = $1)",
+            &input.feed_id,
+        )
+        .map_err(|_| database_error())?;
+
+        to_json(&serde_json::json!({
+            "deleted": true,
+            "feed_id": input.feed_id,
+        }))
     }
 }
 

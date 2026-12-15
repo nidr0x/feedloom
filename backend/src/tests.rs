@@ -2958,7 +2958,7 @@ async fn remote_mcp_streamable_http_authenticates_scopes_and_executes_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tool_names.len(), 6);
+    assert_eq!(tool_names.len(), 7);
     for expected in [
         "list_feeds",
         "list_articles",
@@ -2966,6 +2966,7 @@ async fn remote_mcp_streamable_http_authenticates_scopes_and_executes_tools() {
         "set_article_read",
         "set_article_saved",
         "update_feed",
+        "delete_feed",
     ] {
         assert!(tool_names.contains(&expected));
     }
