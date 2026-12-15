@@ -302,6 +302,29 @@ function formatEpoch(value?: number | null, bcp47 = "en-US") {
   return value ? formatDate(new Date(value * 1000).toISOString(), bcp47) : "";
 }
 
+type DateGroupKey = "today" | "yesterday" | "earlier";
+
+function getDateGroupKey(value?: string | null): DateGroupKey {
+  const date = parseEntryDate(value);
+  if (!date) return "earlier";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfEntry = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const dayDiff = Math.round((startOfToday - startOfEntry) / 86_400_000);
+  if (dayDiff <= 0) return "today";
+  if (dayDiff === 1) return "yesterday";
+  return "earlier";
+}
+
+function formatDateGroupLabel(group: DateGroupKey, bcp47 = "en-US"): string {
+  if (group === "earlier") {
+    return bcp47.startsWith("es") ? "Anteriores" : "Earlier";
+  }
+  const rtf = new Intl.RelativeTimeFormat(bcp47, { numeric: "auto" });
+  const raw = rtf.format(group === "today" ? 0 : -1, "day");
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
 function App() {
   const [locale, setLocale] = useState<LocaleCode>(getInitialLocale);
   const t = useMemo(() => createTranslator(locale), [locale]);
@@ -1043,10 +1066,36 @@ function App() {
         event.preventDefault();
         void toggleEntry(selectedEntry, "read");
       }
+      if (event.key === "v" && selectedEntry) {
+        const url = safeHttpUrl(selectedEntry.url);
+        if (url) {
+          event.preventDefault();
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+      }
+      if (event.key === "o" || (event.key === "Enter" && selectedEntry && !target?.closest("button, a"))) {
+        if (selectedEntry) {
+          event.preventDefault();
+          setSelectedEntry(null);
+        } else if (event.key === "o" && visibleEntries.length) {
+          event.preventDefault();
+          selectEntry(visibleEntries[0]);
+        }
+      }
+      if (event.key === "A" && event.shiftKey && !bulkBusy) {
+        event.preventDefault();
+        if (activeFeed) {
+          void markAllRead({ feed_id: activeFeed.id }, `“${activeFeed.title}”`);
+        } else if (activeFolderName) {
+          void markAllRead({ folder: activeFolderName }, `“${activeFolderName}”`);
+        } else {
+          void markAllRead({}, t("nav.all"));
+        }
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addOpen, helpOpen, keyboardShortcutsEnabled, mobileNavOpen, moveReader, newFolderBusy, newFolderFeed, opmlBusy, opmlPreview, selectedEntry, settingsOpen, unsubscribeBusy, unsubscribingFeed, visibleEntries]);
+  }, [activeFeed, activeFolderName, addOpen, bulkBusy, helpOpen, keyboardShortcutsEnabled, mobileNavOpen, moveReader, newFolderBusy, newFolderFeed, opmlBusy, opmlPreview, selectEntry, selectedEntry, settingsOpen, t, unsubscribeBusy, unsubscribingFeed, visibleEntries]);
 
   const filteredEntries = visibleEntries;
 
@@ -1510,6 +1559,14 @@ function App() {
             {safeHttpUrl(entry.url) && <a href={safeHttpUrl(entry.url)} target="_blank" rel="noopener noreferrer">{t("reader.continueOriginal")}</a>}
           </div>
         )}
+        {safeHttpUrl(entry.url) && (
+          <div className="inline-article-footer">
+            <a className="inline-visit-website" href={safeHttpUrl(entry.url)} target="_blank" rel="noopener noreferrer">
+              <span>{t("reader.continueOriginal")}</span>
+              <ExternalLink size={15} />
+            </a>
+          </div>
+        )}
       </div>
     </article>
   );
@@ -1865,12 +1922,20 @@ function App() {
                   <p>{feeds.length === 0 ? t("list.emptyNoFeedsBody") : t("list.emptyNoEntriesBody")}</p>
                   {feeds.length === 0 && <button className="button button-primary" onClick={() => setAddOpen(true)}><Plus size={16} /> {t("list.emptyNoFeedsAction")}</button>}
                 </div>
-              ) : filteredEntries.map((entry) => {
+              ) : filteredEntries.map((entry, index) => {
                 const entryFeed = feedsById.get(entry.feed_id);
                 const thumbnail = entryThumbnails.get(entry.id);
                 const isInlineExpanded = activeLayoutMode === "compact" && selectedEntry?.id === entry.id;
+                const entryUrl = safeHttpUrl(entry.url);
+                const dateGroup = activeLayoutMode !== "cards" ? getDateGroupKey(entry.published_at) : null;
+                const prevDateGroup = activeLayoutMode !== "cards" && index > 0
+                  ? getDateGroupKey(filteredEntries[index - 1].published_at)
+                  : null;
                 return (
                 <div className="entry-item" key={entry.id}>
+                  {dateGroup && dateGroup !== prevDateGroup && (
+                    <div className="entry-date-group">{formatDateGroupLabel(dateGroup, localeMeta.bcp47)}</div>
+                  )}
                   <div className={"entry-row" + (isInlineExpanded ? " is-inline-expanded" : "")}>
                     <input
                       className="entry-select"
@@ -1885,12 +1950,31 @@ function App() {
                           : current.filter((id) => id !== entry.id));
                       }}
                     />
-                    <button
+                    <div
                       className={"entry-card" + (selectedEntry?.id === entry.id ? " selected" : "") + (entry.is_read ? " read" : "")}
                       data-entry-id={entry.id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => selectEntry(entry)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          selectEntry(entry);
+                        }
+                      }}
                     >
-                      <Bookmark size={14} className={"entry-bookmark-icon" + (entry.is_saved ? " is-saved" : "")} fill={entry.is_saved ? "currentColor" : "none"} aria-hidden="true" />
+                      <button
+                        type="button"
+                        className={"entry-bookmark-btn" + (entry.is_saved ? " is-saved" : "")}
+                        aria-label={entry.is_saved ? t("reader.unsave") : t("reader.save")}
+                        title={entry.is_saved ? t("reader.unsave") : t("reader.save")}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void toggleEntry(entry, "save");
+                        }}
+                      >
+                        <Bookmark size={14} fill={entry.is_saved ? "currentColor" : "none"} />
+                      </button>
                       <span className={"unread-dot" + (entry.is_read ? " dot-hidden" : "")} />
                       {thumbnail && <img className="entry-thumbnail" src={thumbnail} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />}
                       <span className="entry-card-content">
@@ -1900,6 +1984,38 @@ function App() {
                             <span className="entry-source-label">{entry.feed_title || entryFeed?.title || t("feed.defaultSource")}</span>
                           </span>
                           <span className="entry-time" title={formatDate(entry.published_at, localeMeta.bcp47)}>{formatRelativeTime(entry.published_at, localeMeta.bcp47, t)}</span>
+                          <span className="entry-hover-actions" onClick={(event) => event.stopPropagation()}>
+                            <button
+                              type="button"
+                              className={"entry-hover-btn" + (entry.is_saved ? " is-active" : "")}
+                              aria-label={entry.is_saved ? t("reader.unsave") : t("reader.save")}
+                              title={entry.is_saved ? t("reader.unsave") : t("reader.save")}
+                              onClick={() => void toggleEntry(entry, "save")}
+                            >
+                              {entry.is_saved ? <Star size={14} fill="currentColor" /> : <Bookmark size={14} />}
+                            </button>
+                            <button
+                              type="button"
+                              className="entry-hover-btn"
+                              aria-label={entry.is_read ? t("reader.markUnread") : t("reader.markRead")}
+                              title={entry.is_read ? t("reader.markUnread") : t("reader.markRead")}
+                              onClick={() => void toggleEntry(entry, "read")}
+                            >
+                              <Check size={14} />
+                            </button>
+                            {entryUrl && (
+                              <a
+                                className="entry-hover-btn"
+                                href={entryUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={t("reader.openSource")}
+                                title={t("reader.openSource")}
+                              >
+                                <ExternalLink size={14} />
+                              </a>
+                            )}
+                          </span>
                         </span>
                         <span className="entry-headline-row">
                           <span className="entry-title">{entry.title}</span>
@@ -1907,7 +2023,7 @@ function App() {
                         </span>
                       </span>
                       {entry.is_saved && <Bookmark className="saved-mark" size={16} fill="currentColor" />}
-                    </button>
+                    </div>
                   </div>
                   {isInlineExpanded && selectedEntry && renderInlineArticle(selectedEntry)}
                 </div>
@@ -2457,7 +2573,9 @@ function App() {
               <div><span>{t("help.search")}</span><kbd>/</kbd></div>
               <div><span>{t("help.save")}</span><kbd>S</kbd></div>
               <div><span>{t("help.read")}</span><kbd>M</kbd></div>
-              <div><span>{t("help.escape")}</span><kbd>Esc</kbd></div>
+              <div><span>{t("reader.openSource")}</span><kbd>V</kbd></div>
+              <div><span>{t("help.escape")}</span><span><kbd>O</kbd> <kbd>Enter</kbd> <kbd>Esc</kbd></span></div>
+              <div><span>{t("feed.markRead")}</span><span><kbd>Shift</kbd> <kbd>A</kbd></span></div>
             </div>
             {!keyboardShortcutsEnabled && <p className="settings-copy">{t("help.disabledNote")}</p>}
           </section>
