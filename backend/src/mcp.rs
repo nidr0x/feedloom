@@ -515,7 +515,7 @@ impl FeedloomMcp {
 
         let subscribed = db_fetch_optional!(
             &self.pool,
-            (i64,),
+            (i32,),
             "SELECT 1 FROM subscriptions WHERE user_id = $1 AND feed_id = $2",
             user_id,
             &input.feed_id,
