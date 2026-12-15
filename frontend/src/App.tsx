@@ -207,7 +207,7 @@ function faviconProxyUrl(feed?: Feed) {
   try {
     const website = new URL(websiteUrl);
     const iconUrl = new URL("/favicon.ico", website.origin);
-    const proxyUrl = new URL("/api/image", window.location.origin);
+    const proxyUrl = new URL("/api/favicon", window.location.origin);
     proxyUrl.searchParams.set("url", iconUrl.toString());
     return proxyUrl.toString();
   } catch {
