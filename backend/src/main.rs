@@ -683,6 +683,7 @@ fn app_router(state: AppState) -> Router {
             get(get_preferences).put(save_preferences),
         )
         .route("/api/image", get(proxy_image))
+        .route("/api/favicon", get(proxy_favicon))
         .route("/api/feeds", get(list_feeds).post(add_feed))
         .route("/api/feeds/discover", post(discover_feed))
         .route(
@@ -1100,12 +1101,43 @@ async fn proxy_image(
     Query(query): Query<ImageQuery>,
 ) -> Result<Response, ApiError> {
     let _user = require_user(&state, &headers).await?;
+    fetch_proxied_image(&query.url, true).await
+}
+
+async fn proxy_favicon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ImageQuery>,
+) -> Result<Response, ApiError> {
+    let _user = require_user(&state, &headers).await?;
     let raw_url = validate_feed_url(&query.url)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid favicon URL."))?;
+    let parsed = Url::parse(&raw_url).map_err(|_| ApiError::internal())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid favicon host."))?
+        .to_string();
+
+    if let Ok(resp) = fetch_proxied_image(&raw_url, false).await {
+        return Ok(resp);
+    }
+
+    let ddg_url = format!("https://icons.duckduckgo.com/ip3/{host}.ico");
+    if let Ok(resp) = fetch_proxied_image(&ddg_url, false).await {
+        return Ok(resp);
+    }
+
+    let google_url = format!("https://www.google.com/s2/favicons?domain={host}&sz=32");
+    fetch_proxied_image(&google_url, false).await
+}
+
+async fn fetch_proxied_image(raw_url: &str, check_tracking: bool) -> Result<Response, ApiError> {
+    let raw_url = validate_feed_url(raw_url)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid image URL."))?;
     let mut image_url = Url::parse(&raw_url).map_err(|_| ApiError::internal())?;
     image_url.set_fragment(None);
 
-    if is_tracking_image_url(&image_url) {
+    if check_tracking && is_tracking_image_url(&image_url) {
         return transparent_image();
     }
 
