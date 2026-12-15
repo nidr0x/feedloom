@@ -1137,6 +1137,7 @@ kbd {
   }
   .app-shell:not(.reader-is-open) .entry-list.layout-compact .entry-card.read .entry-title,
   .app-shell.inline-reader-mode .entry-list.layout-compact .entry-card.read .entry-title {
+    color: var(--text-secondary);
     font-weight: 400;
   }
   .app-shell:not(.reader-is-open) .entry-list.layout-compact .entry-summary,
@@ -1166,6 +1167,7 @@ kbd {
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--bg-canvas);
+    cursor: pointer;
   }
   .inline-article-close {
     position: absolute;
@@ -1175,6 +1177,10 @@ kbd {
   .inline-article-body {
     max-width: 660px;
     margin: 0 auto;
+    cursor: default;
+  }
+  .inline-article-header {
+    cursor: pointer;
   }
   .inline-article-body .article-title {
     margin-top: 0;

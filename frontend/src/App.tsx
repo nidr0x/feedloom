@@ -946,6 +946,29 @@ function App() {
     }
   }, [folderOpen]);
 
+  const markEntryRead = useCallback(async (entry: Entry) => {
+    if (entry.is_read) return;
+    const requestQueryKey = queryKeyRef.current;
+    const setReadState = (read: boolean) => {
+      const update = (item: Entry) => item.id === entry.id ? { ...item, is_read: read } : item;
+      setEntries((current) => current.map(update));
+      setSelectedEntry((current) => current ? update(current) : null);
+    };
+    setReadState(true);
+    try {
+      await api("/api/entries/" + encodeURIComponent(entry.id) + "/read", {
+        method: "POST",
+        body: JSON.stringify({ read: true }),
+      });
+      await loadFeeds();
+    } catch (error) {
+      setReadState(false);
+      if (queryKeyRef.current === requestQueryKey) {
+        setPageNotice(error instanceof Error ? error.message : t("error.updateEntry"));
+      }
+    }
+  }, [loadFeeds, t]);
+
   const selectEntry = useCallback((entry: Entry) => {
     const index = visibleEntries.findIndex((item) => item.id === entry.id);
     readerNeighborsRef.current = {
@@ -953,8 +976,11 @@ function App() {
       previousId: index > 0 ? visibleEntries[index - 1]?.id : undefined,
       nextId: index >= 0 ? visibleEntries[index + 1]?.id : undefined,
     };
-    setSelectedEntry(entry);
-  }, [visibleEntries]);
+    setSelectedEntry(entry.is_read ? entry : { ...entry, is_read: true });
+    if (!entry.is_read) {
+      void markEntryRead(entry);
+    }
+  }, [markEntryRead, visibleEntries]);
 
   const moveReader = useCallback((direction: "next" | "previous") => {
     if (!visibleEntries.length) return;
@@ -1369,8 +1395,23 @@ function App() {
   const canGoNext = visibleEntries.length > 0 && (selectedEntryIndex === -1 || selectedEntryIndex < visibleEntries.length - 1);
   const isExtractingSelected = Boolean(selectedEntry && fullTextBusyEntryId === selectedEntry.id);
 
+  const handleInlineArticleClick = (event: React.MouseEvent<HTMLElement>) => {
+    if (window.getSelection()?.toString()) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest("a, button, input, select, textarea")) return;
+    if (event.target === event.currentTarget || target.closest(".inline-article-header")) {
+      setSelectedEntry(null);
+    }
+  };
+
   const renderInlineArticle = (entry: Entry) => (
-    <article className="inline-article-card" data-entry-id={entry.id} aria-label={t("reader.inlineAria")}>
+    <article
+      className="inline-article-card"
+      data-entry-id={entry.id}
+      aria-label={t("reader.inlineAria")}
+      onClick={handleInlineArticleClick}
+    >
       <button
         className="icon-button inline-article-close"
         type="button"
@@ -1381,22 +1422,24 @@ function App() {
         <X size={18} />
       </button>
       <div className="inline-article-body">
-        <h1 className="article-title">{entry.title}</h1>
-        <div className="inline-article-meta">
-          <FeedFavicon feed={selectedEntryFeed} size={14} enabled={externalImagesAllowed} />
-          <span>{entry.feed_title || selectedEntryFeed?.title || t("feed.defaultSource")}</span>
-          {entry.author && (
-            <>
-              <span className="kicker-separator">/</span>
-              <span>{t("reader.byAuthor", { author: entry.author })}</span>
-            </>
-          )}
-          {formatDate(entry.published_at, localeMeta.bcp47) && (
-            <>
-              <span className="kicker-separator">/</span>
-              <time title={entry.published_at || undefined}>{formatDate(entry.published_at, localeMeta.bcp47)}</time>
-            </>
-          )}
+        <div className="inline-article-header">
+          <h1 className="article-title">{entry.title}</h1>
+          <div className="inline-article-meta">
+            <FeedFavicon feed={selectedEntryFeed} size={14} enabled={externalImagesAllowed} />
+            <span>{entry.feed_title || selectedEntryFeed?.title || t("feed.defaultSource")}</span>
+            {entry.author && (
+              <>
+                <span className="kicker-separator">/</span>
+                <span>{t("reader.byAuthor", { author: entry.author })}</span>
+              </>
+            )}
+            {formatDate(entry.published_at, localeMeta.bcp47) && (
+              <>
+                <span className="kicker-separator">/</span>
+                <time title={entry.published_at || undefined}>{formatDate(entry.published_at, localeMeta.bcp47)}</time>
+              </>
+            )}
+          </div>
         </div>
         <div className="inline-article-actions">
           <div className="reader-nav-group" role="group" aria-label={t("reader.navAria")}>
