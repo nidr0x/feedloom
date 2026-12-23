@@ -7,6 +7,7 @@ import {
   Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, X,
 } from "lucide-react";
 import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
+import { AddSubscriptionDialog } from "./components/AddSubscriptionDialog";
 import { createTranslator, getInitialLocale, getLocaleMeta, LANGUAGES, saveLocale, type LocaleCode, type Translator } from "./i18n";
 
 type ViewKey = string;
@@ -345,10 +346,6 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [pageNotice, setPageNotice] = useState("");
   const [addOpen, setAddOpen] = useState(false);
-  const [addError, setAddError] = useState("");
-  const [addBusy, setAddBusy] = useState(false);
-  const [feedCandidates, setFeedCandidates] = useState<FeedCandidate[]>([]);
-  const [selectedCandidateUrl, setSelectedCandidateUrl] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [folderOpen, setFolderOpen] = useState<Record<string, boolean>>(getSavedFolderOpen);
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
@@ -1189,53 +1186,23 @@ function App() {
     setSelectedEntry(null);
   };
 
-  const addFeed = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setAddError("");
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const url = String(form.get("url") || "").trim();
-    const folder = String(form.get("folder") || "Inbox").trim() || "Inbox";
-    if (!safeHttpUrl(url)) {
-      setAddError(t("add.invalidUrl"));
-      return;
-    }
-    setAddBusy(true);
-    try {
-      let candidateUrl = selectedCandidateUrl;
-      if (!feedCandidates.length) {
-        const discovered = await api<{ candidates: FeedCandidate[] }>("/api/feeds/discover", {
-          method: "POST",
-          body: JSON.stringify({ url }),
-        });
-        if (discovered.candidates.length > 1) {
-          setFeedCandidates(discovered.candidates);
-          setSelectedCandidateUrl(discovered.candidates[0].url);
-          setAddBusy(false);
-          return;
-        }
-        candidateUrl = discovered.candidates[0]?.url || "";
-      }
-      if (!candidateUrl) {
-        setAddError(t("add.selectCandidate"));
-        return;
-      }
-      await api<Feed>("/api/feeds", {
-        method: "POST",
-        body: JSON.stringify({ url: candidateUrl, folder }),
-      });
-      setAddOpen(false);
-      setFeedCandidates([]);
-      setSelectedCandidateUrl("");
-      formElement.reset();
-      await loadFeeds();
-      chooseView("unread");
-      setPageNotice(t("notice.feedAdded"));
-    } catch (error) {
-      setAddError(error instanceof Error ? error.message : t("add.error"));
-    } finally {
-      setAddBusy(false);
-    }
+  const discoverFeeds = async (url: string) => {
+    const discovered = await api<{ candidates: FeedCandidate[] }>("/api/feeds/discover", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+    return discovered.candidates;
+  };
+
+  const subscribeToFeed = async (url: string, folder: string) => {
+    await api<Feed>("/api/feeds", {
+      method: "POST",
+      body: JSON.stringify({ url, folder }),
+    });
+    setAddOpen(false);
+    await loadFeeds();
+    chooseView("unread");
+    setPageNotice(t("notice.feedAdded"));
   };
 
   const moveFeedToFolder = async (feed: Feed, folder: string) => {
@@ -2134,71 +2101,15 @@ function App() {
         </section>
       </main>
 
-      {addOpen && (
-        <div className="modal-backdrop" onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setAddOpen(false);
-        }}>
-          <section ref={addDialogRef} tabIndex={-1} className="add-dialog" role="dialog" aria-modal="true" aria-labelledby="add-title">
-            <div className="dialog-heading">
-              <div className="dialog-icon"><Rss size={18} /></div>
-              <button className="icon-button" aria-label={t("help.close")} onClick={() => setAddOpen(false)}><X size={18} /></button>
-            </div>
-            <p className="eyebrow">{t("add.eyebrow")}</p>
-            <h2 id="add-title">{t("add.title")}</h2>
-            <p className="dialog-copy">{t("add.copy")}</p>
-            <form onSubmit={addFeed}>
-              <label className="field-label" htmlFor="feed-url">{t("add.urlLabel")}</label>
-              <input
-                className="text-input"
-                id="feed-url"
-                name="url"
-                type="url"
-                data-dialog-initial
-                readOnly={feedCandidates.length > 0}
-                required
-              />
-              {feedCandidates.length > 0 && (
-                <div className="feed-candidate-picker">
-                  <label className="field-label" htmlFor="feed-candidate">{t("add.candidatesLabel")}</label>
-                  <select
-                    className="text-input"
-                    id="feed-candidate"
-                    value={selectedCandidateUrl}
-                    onChange={(event) => setSelectedCandidateUrl(event.target.value)}
-                  >
-                    {feedCandidates.map((candidate) => (
-                      <option value={candidate.url} key={candidate.url}>
-                        {candidate.title} · {candidate.mime_type}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="candidate-url">{selectedCandidateUrl}</span>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() => {
-                      setFeedCandidates([]);
-                      setSelectedCandidateUrl("");
-                    }}
-                  >
-                    {t("add.tryAnother")}
-                  </button>
-                </div>
-              )}
-              <label className="field-label" htmlFor="feed-folder">{t("add.folderLabel")}</label>
-              <input className="text-input" id="feed-folder" name="folder" type="text" defaultValue="Inbox" maxLength={80} />
-              {addError && <p className="field-error" role="alert">{addError}</p>}
-              <div className="dialog-actions">
-                <button type="button" className="button button-quiet" onClick={() => setAddOpen(false)}>{t("add.cancel")}</button>
-                <button type="submit" className="button button-primary" disabled={addBusy}>
-                  {addBusy ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />}
-                  {addBusy ? t("add.searching") : feedCandidates.length ? t("add.followSelected") : t("add.searchFeeds")}
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
-      )}
+      <AddSubscriptionDialog
+        open={addOpen}
+        dialogRef={addDialogRef}
+        folders={groupedFeeds.map(([folder]) => folder)}
+        t={t}
+        onClose={() => setAddOpen(false)}
+        onDiscover={discoverFeeds}
+        onSubscribe={subscribeToFeed}
+      />
       {settingsOpen && (
         <div className="modal-backdrop" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setSettingsOpen(false);
