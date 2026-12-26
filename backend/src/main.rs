@@ -181,7 +181,7 @@ struct SessionUser {
 }
 
 #[derive(Serialize, FromRow)]
-struct FeedDto {
+struct FeedRow {
     id: String,
     title: String,
     url: String,
@@ -194,6 +194,27 @@ struct FeedDto {
     last_error: Option<String>,
     consecutive_failures: i64,
     articles_per_week: i64,
+    latest_entry_at: Option<String>,
+    layout_mode: Option<String>,
+    layout_density: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FeedDto {
+    id: String,
+    title: String,
+    url: String,
+    site_url: Option<String>,
+    folder: String,
+    folders: Vec<String>,
+    unread_count: i64,
+    last_updated_at: Option<i64>,
+    last_attempted_at: Option<i64>,
+    next_attempt_at: Option<i64>,
+    last_error: Option<String>,
+    consecutive_failures: i64,
+    articles_per_week: i64,
+    latest_entry_at: Option<String>,
     layout_mode: Option<String>,
     layout_density: Option<String>,
 }
@@ -221,6 +242,8 @@ struct EntryDto {
     summary: Option<String>,
     content_html: Option<String>,
     full_text_html: Option<String>,
+    media_url: Option<String>,
+    media_type: Option<String>,
     published_at: Option<String>,
     is_read: bool,
     is_saved: bool,
@@ -230,6 +253,7 @@ struct EntryDto {
 struct AddFeedInput {
     url: String,
     folder: Option<String>,
+    folders: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -326,7 +350,13 @@ struct ReadAllInput {
 
 #[derive(Deserialize)]
 struct MoveFeedInput {
-    folder: String,
+    folder: Option<String>,
+    folders: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct BulkDeleteFeedsInput {
+    feed_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -480,6 +510,8 @@ struct ParsedEntry {
     author: Option<String>,
     summary: Option<String>,
     content_html: Option<String>,
+    media_url: Option<String>,
+    media_type: Option<String>,
     published_at: Option<String>,
 }
 
@@ -686,6 +718,7 @@ fn app_router(state: AppState) -> Router {
         .route("/api/favicon", get(proxy_favicon))
         .route("/api/feeds", get(list_feeds).post(add_feed))
         .route("/api/feeds/discover", post(discover_feed))
+        .route("/api/feeds/bulk-delete", post(bulk_remove_feeds))
         .route(
             "/api/feeds/{feed_id}/view",
             axum::routing::put(save_feed_view_preference),
@@ -1453,13 +1486,76 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok(response)
 }
 
+fn normalize_folders(single: Option<&str>, multiple: Option<&[String]>) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(items) = multiple {
+        for raw in items {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cleaned = clean_folder(trimmed);
+            if seen.insert(cleaned.to_ascii_lowercase()) {
+                result.push(cleaned);
+            }
+        }
+    }
+    if result.is_empty()
+        && let Some(raw) = single
+        && !raw.trim().is_empty()
+    {
+        let cleaned = clean_folder(raw);
+        if seen.insert(cleaned.to_ascii_lowercase()) {
+            result.push(cleaned);
+        }
+    }
+    if result.is_empty() {
+        result.push("Inbox".to_owned());
+    }
+    result
+}
+
+async fn set_subscription_folders(
+    tx: &mut DbTx<'_>,
+    user_id: i64,
+    feed_id: &str,
+    folders: &[String],
+) -> Result<(), sqlx::Error> {
+    db_execute!(
+        &mut *tx,
+        "DELETE FROM subscription_folders WHERE user_id = $1 AND feed_id = $2",
+        user_id,
+        feed_id
+    )?;
+    let ts = now();
+    for folder in folders {
+        db_execute!(
+            &mut *tx,
+            "INSERT INTO subscription_folders (user_id, feed_id, folder, created_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id, feed_id, folder) DO NOTHING",
+            user_id,
+            feed_id,
+            folder,
+            ts
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct SubscriptionFolderRow {
+    feed_id: String,
+    folder: String,
+}
+
 async fn fetch_user_feeds(
     pool: &DbPool,
     user_id: i64,
     feed_id: Option<&str>,
 ) -> Result<Vec<FeedDto>, sqlx::Error> {
     let week_ago = now().saturating_sub(7 * 24 * 60 * 60);
-    match pool {
+    let rows = match pool {
         DbPool::Sqlite(sqlite_pool) => {
             let mut query = QueryBuilder::<Sqlite>::new(
                 "SELECT f.id, f.title, f.url, f.site_url, s.folder, \
@@ -1472,6 +1568,7 @@ async fn fetch_user_feeds(
             query.push_bind(week_ago);
             query.push(
                 ") THEN 1 END) AS articles_per_week, \
+                 MAX(e.published_at) AS latest_entry_at, \
                  v.layout_mode, v.layout_density \
                  FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
                  LEFT JOIN entries e ON e.feed_id = f.id \
@@ -1487,7 +1584,7 @@ async fn fetch_user_feeds(
                 " GROUP BY s.id, f.id, f.title, f.url, f.site_url, s.folder, f.fetched_at, f.last_attempted_at, f.next_attempt_at, f.last_error, f.consecutive_failures, v.layout_mode, v.layout_density \
                  ORDER BY s.folder, f.title",
             );
-            query.build_query_as::<FeedDto>().fetch_all(sqlite_pool).await
+            query.build_query_as::<FeedRow>().fetch_all(sqlite_pool).await?
         }
         DbPool::Postgres(pg_pool) => {
             let mut query = QueryBuilder::<Postgres>::new(
@@ -1496,6 +1593,7 @@ async fn fetch_user_feeds(
                  f.fetched_at AS last_updated_at, f.last_attempted_at, f.next_attempt_at, \
                  f.last_error, f.consecutive_failures, \
                  COUNT(CASE WHEN e.id IS NOT NULL AND COALESCE(feedloom_parse_timestamptz(e.published_at), to_timestamp(e.created_at)) >= NOW() - INTERVAL '7 days' THEN 1 END) AS articles_per_week, \
+                 MAX(e.published_at) AS latest_entry_at, \
                  v.layout_mode, v.layout_density \
                  FROM subscriptions s JOIN feeds f ON f.id = s.feed_id \
                  LEFT JOIN entries e ON e.feed_id = f.id \
@@ -1511,9 +1609,50 @@ async fn fetch_user_feeds(
                 " GROUP BY s.id, f.id, f.title, f.url, f.site_url, s.folder, f.fetched_at, f.last_attempted_at, f.next_attempt_at, f.last_error, f.consecutive_failures, v.layout_mode, v.layout_density \
                  ORDER BY s.folder, f.title",
             );
-            query.build_query_as::<FeedDto>().fetch_all(pg_pool).await
+            query.build_query_as::<FeedRow>().fetch_all(pg_pool).await?
         }
+    };
+    let folder_rows = db_fetch_all!(
+        pool,
+        SubscriptionFolderRow,
+        "SELECT feed_id, folder FROM subscription_folders WHERE user_id = $1 ORDER BY folder",
+        user_id
+    )?;
+    let mut folders_by_feed: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for item in folder_rows {
+        folders_by_feed
+            .entry(item.feed_id)
+            .or_default()
+            .push(item.folder);
     }
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let mut folders = folders_by_feed.remove(&row.id).unwrap_or_default();
+            if folders.is_empty() {
+                folders.push(row.folder.clone());
+            }
+            FeedDto {
+                id: row.id,
+                title: row.title,
+                url: row.url,
+                site_url: row.site_url,
+                folder: folders.first().cloned().unwrap_or(row.folder),
+                folders,
+                unread_count: row.unread_count,
+                last_updated_at: row.last_updated_at,
+                last_attempted_at: row.last_attempted_at,
+                next_attempt_at: row.next_attempt_at,
+                last_error: row.last_error,
+                consecutive_failures: row.consecutive_failures,
+                articles_per_week: row.articles_per_week,
+                latest_entry_at: row.latest_entry_at,
+                layout_mode: row.layout_mode,
+                layout_density: row.layout_density,
+            }
+        })
+        .collect())
 }
 
 async fn list_feeds(
@@ -1561,6 +1700,174 @@ async fn save_feed_view_preference(
     }))
 }
 
+fn discover_platform_feeds(url: &Url, html: Option<&[u8]>) -> Vec<FeedCandidate> {
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_candidate = |raw_url: String, title: String, mime_type: &str| {
+        if let Some(safe) = safe_discovered_feed_url(&raw_url)
+            && seen.insert(safe.clone())
+        {
+            candidates.push(FeedCandidate {
+                url: safe,
+                title,
+                mime_type: mime_type.to_owned(),
+            });
+        }
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    // YouTube
+    if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    ) {
+        if let Some(playlist_id) = url
+            .query_pairs()
+            .find(|(k, _)| k == "list")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty())
+        {
+            push_candidate(
+                format!("https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}"),
+                "YouTube Playlist".to_owned(),
+                "application/atom+xml",
+            );
+        }
+        if segments.len() >= 2 && segments[0] == "channel" {
+            let channel_id = segments[1];
+            push_candidate(
+                format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"),
+                "YouTube Channel".to_owned(),
+                "application/atom+xml",
+            );
+        } else if let Some(body) = html {
+            let text = String::from_utf8_lossy(body);
+            if let Some(channel_id) = extract_youtube_channel_id(&text) {
+                push_candidate(
+                    format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"),
+                    "YouTube Channel".to_owned(),
+                    "application/atom+xml",
+                );
+            }
+        }
+    }
+
+    // Reddit
+    if matches!(
+        host.as_str(),
+        "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com"
+    ) {
+        if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("r") {
+            let sub = segments[1];
+            push_candidate(
+                format!("https://www.reddit.com/r/{sub}/.rss"),
+                format!("r/{sub}"),
+                "application/atom+xml",
+            );
+        } else if segments.len() >= 2
+            && (segments[0].eq_ignore_ascii_case("user") || segments[0].eq_ignore_ascii_case("u"))
+        {
+            let user = segments[1];
+            push_candidate(
+                format!("https://www.reddit.com/user/{user}/.rss"),
+                format!("u/{user}"),
+                "application/atom+xml",
+            );
+        }
+    }
+
+    // GitHub
+    if matches!(host.as_str(), "github.com" | "www.github.com") {
+        let reserved = [
+            "features",
+            "explore",
+            "topics",
+            "trending",
+            "collections",
+            "events",
+            "sponsors",
+            "pricing",
+            "enterprise",
+            "team",
+            "login",
+            "signup",
+            "settings",
+            "marketplace",
+            "notifications",
+            "orgs",
+            "search",
+            "about",
+            "security",
+        ];
+        if !segments.is_empty() && !reserved.contains(&segments[0].to_ascii_lowercase().as_str()) {
+            if segments.len() >= 2 {
+                let owner = segments[0];
+                let repo = segments[1].trim_end_matches(".git");
+                push_candidate(
+                    format!("https://github.com/{owner}/{repo}/releases.atom"),
+                    format!("{owner}/{repo} — Releases"),
+                    "application/atom+xml",
+                );
+                push_candidate(
+                    format!("https://github.com/{owner}/{repo}/commits.atom"),
+                    format!("{owner}/{repo} — Commits"),
+                    "application/atom+xml",
+                );
+                push_candidate(
+                    format!("https://github.com/{owner}/{repo}/tags.atom"),
+                    format!("{owner}/{repo} — Tags"),
+                    "application/atom+xml",
+                );
+            } else {
+                let user = segments[0];
+                push_candidate(
+                    format!("https://github.com/{user}.atom"),
+                    format!("GitHub — {user}"),
+                    "application/atom+xml",
+                );
+            }
+        }
+    }
+
+    candidates
+}
+
+fn extract_youtube_channel_id(html: &str) -> Option<String> {
+    if let Some(pos) = html.find("\"channelId\":\"UC") {
+        let rest = &html[pos + "\"channelId\":\"".len()..];
+        if let Some(end) = rest.find('"') {
+            let id = &rest[..end];
+            if id.len() == 24 && id.starts_with("UC") {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    if let Some(pos) = html.find("itemprop=\"channelId\" content=\"UC") {
+        let rest = &html[pos + "itemprop=\"channelId\" content=\"".len()..];
+        if let Some(end) = rest.find('"') {
+            let id = &rest[..end];
+            if id.len() == 24 && id.starts_with("UC") {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    if let Some(pos) = html.find("https://www.youtube.com/channel/UC") {
+        let rest = &html[pos + "https://www.youtube.com/channel/".len()..];
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if id.len() == 24 && id.starts_with("UC") {
+            return Some(id);
+        }
+    }
+    None
+}
+
 async fn discover_feed(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1574,6 +1881,14 @@ async fn discover_feed(
             "Enter a valid public HTTP or HTTPS URL.",
         )
     })?;
+    if let Ok(parsed_url) = Url::parse(&url) {
+        let direct_platform = discover_platform_feeds(&parsed_url, None);
+        if !direct_platform.is_empty() {
+            return Ok(Json(DiscoverFeedResult {
+                candidates: direct_platform,
+            }));
+        }
+    }
     let resource = fetch_resource(
         &url,
         "text/html,application/xhtml+xml,application/rss+xml,application/atom+xml,application/feed+json,application/json;q=0.9,*/*;q=0.1",
@@ -1585,7 +1900,15 @@ async fn discover_feed(
         resource.content_type.as_str(),
         "text/html" | "application/xhtml+xml"
     ) {
-        discover_alternate_feeds(&resource.bytes, &resource.final_url)
+        let mut combined = discover_platform_feeds(&resource.final_url, Some(&resource.bytes));
+        let mut seen: std::collections::HashSet<String> =
+            combined.iter().map(|c| c.url.clone()).collect();
+        for c in discover_alternate_feeds(&resource.bytes, &resource.final_url) {
+            if seen.insert(c.url.clone()) {
+                combined.push(c);
+            }
+        }
+        combined
     } else {
         let final_url = resource.final_url.to_string();
         parse_feed_with_base_uri(&resource.bytes, None, None, &url, &final_url).map_err(|_| {
@@ -1724,20 +2047,26 @@ async fn add_feed(
             ));
         }
     };
-    let folder = clean_folder(input.folder.as_deref().unwrap_or("Inbox"));
+    let folders = normalize_folders(input.folder.as_deref(), input.folders.as_deref());
+    let primary_folder = folders[0].clone();
     let poll_minutes = user_poll_minutes(&state.pool, user.id, state.poll_minutes)
         .await
         .unwrap_or(state.poll_minutes);
     let feed_id = upsert_feed(
         &state.pool,
         &url,
-        &folder,
+        &primary_folder,
         user.id,
         parsed,
         poll_minutes,
     )
     .await
     .map_err(|_| ApiError::internal())?;
+    let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
+    set_subscription_folders(&mut tx, user.id, &feed_id, &folders)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
     let feed = fetch_user_feeds(&state.pool, user.id, Some(&feed_id))
         .await
         .map_err(|_| ApiError::internal())?
@@ -1780,6 +2109,8 @@ async fn remove_feed(
     if result == 0 {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Feed not found."));
     }
+    db_execute!(&mut tx, "DELETE FROM subscription_folders WHERE user_id = $1 AND feed_id = $2", user.id, &feed_id)
+        .map_err(|_| ApiError::internal())?;
     db_execute!(&mut tx, "DELETE FROM feed_view_preferences WHERE user_id = $1 AND feed_id = $2", user.id, &feed_id)
         .map_err(|_| ApiError::internal())?;
     db_execute!(&mut tx, "DELETE FROM feeds WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE feed_id = $2)", &feed_id, &feed_id)
@@ -1791,6 +2122,40 @@ async fn remove_feed(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn bulk_remove_feeds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<BulkDeleteFeedsInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    if input.feed_ids.is_empty() {
+        return Ok(Json(serde_json::json!({ "deleted": 0 })));
+    }
+    let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
+    let mut deleted = 0_u64;
+    for feed_id in input.feed_ids.iter().take(500) {
+        let result = db_execute!(&mut tx, "DELETE FROM subscriptions WHERE feed_id = $1 AND user_id = $2", feed_id, user.id)
+            .map_err(|_| ApiError::internal())?;
+        if result > 0 {
+            deleted += result;
+            db_execute!(&mut tx, "DELETE FROM subscription_folders WHERE user_id = $1 AND feed_id = $2", user.id, feed_id)
+                .map_err(|_| ApiError::internal())?;
+            db_execute!(&mut tx, "DELETE FROM feed_view_preferences WHERE user_id = $1 AND feed_id = $2", user.id, feed_id)
+                .map_err(|_| ApiError::internal())?;
+            db_execute!(&mut tx, "DELETE FROM feeds WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE feed_id = $2)", feed_id, feed_id)
+                .map_err(|_| ApiError::internal())?;
+        }
+    }
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    if deleted > 0 {
+        reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    }
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
 async fn move_feed(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1799,15 +2164,19 @@ async fn move_feed(
 ) -> Result<StatusCode, ApiError> {
     check_origin(&headers, &state.public_origin)?;
     let user = require_user(&state, &headers).await?;
-    let folder = clean_folder(&input.folder);
+    let folders = normalize_folders(input.folder.as_deref(), input.folders.as_deref());
+    let primary_folder = folders[0].clone();
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
     let moved =
-        db_execute!(&mut tx, "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND feed_id = $3", folder, user.id, &feed_id)
+        db_execute!(&mut tx, "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND feed_id = $3", &primary_folder, user.id, &feed_id)
             .map_err(|_| ApiError::internal())?;
     if moved == 0 {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Feed not found."));
     }
-    db_execute!(&mut tx, "UPDATE saved_articles SET folder = (SELECT folder FROM subscriptions WHERE user_id = $1 AND feed_id = $2) WHERE user_id = $3 AND feed_id = $4", user.id, &feed_id, user.id, &feed_id)
+    set_subscription_folders(&mut tx, user.id, &feed_id, &folders)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    db_execute!(&mut tx, "UPDATE saved_articles SET folder = $1 WHERE user_id = $2 AND feed_id = $3", &primary_folder, user.id, &feed_id)
         .map_err(|_| ApiError::internal())?;
     tx.commit().await.map_err(|_| ApiError::internal())?;
     reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
@@ -1826,14 +2195,50 @@ async fn rename_folder(
     let old_name = clean_folder(&input.from);
     let new_name = clean_folder(&input.to);
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
-    let changed =
-        db_execute!(&mut tx, "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND folder = $3", &new_name, user.id, &old_name)
-            .map_err(|_| ApiError::internal())?;
-    if changed == 0 {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "Folder not found."));
-    }
-    db_execute!(&mut tx, "UPDATE saved_articles SET folder = $1 WHERE user_id = $2 AND folder = $3", &new_name, user.id, &old_name)
+    let mut changed = 0_u64;
+    if old_name != new_name {
+        let feed_ids: Vec<String> = db_fetch_all_scalar!(
+            &mut tx,
+            String,
+            "SELECT feed_id FROM subscription_folders WHERE user_id = $1 AND folder = $2",
+            user.id,
+            &old_name
+        )
         .map_err(|_| ApiError::internal())?;
+        for fid in &feed_ids {
+            db_execute!(
+                &mut tx,
+                "INSERT INTO subscription_folders (user_id, feed_id, folder, created_at) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (user_id, feed_id, folder) DO NOTHING",
+                user.id,
+                fid,
+                &new_name,
+                now()
+            )
+            .map_err(|_| ApiError::internal())?;
+        }
+        changed = db_execute!(
+            &mut tx,
+            "DELETE FROM subscription_folders WHERE user_id = $1 AND folder = $2",
+            user.id,
+            &old_name
+        )
+        .map_err(|_| ApiError::internal())?;
+        let primary_changed = db_execute!(
+            &mut tx,
+            "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND folder = $3",
+            &new_name,
+            user.id,
+            &old_name
+        )
+        .map_err(|_| ApiError::internal())?;
+        if changed == 0 && primary_changed == 0 {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "Folder not found."));
+        }
+        changed = changed.max(primary_changed);
+        db_execute!(&mut tx, "UPDATE saved_articles SET folder = $1 WHERE user_id = $2 AND folder = $3", &new_name, user.id, &old_name)
+            .map_err(|_| ApiError::internal())?;
+    }
     tx.commit().await.map_err(|_| ApiError::internal())?;
     reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
         .await
@@ -1857,7 +2262,7 @@ async fn refresh_folder(
         "SELECT f.id, f.url, f.etag, f.last_modified, f.consecutive_failures \
          FROM feeds f \
          JOIN subscriptions s ON s.feed_id = f.id \
-         WHERE s.user_id = $1 AND s.folder = $2 \
+         WHERE s.user_id = $1 AND (s.folder = $2 OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = f.id AND sf.folder = $2)) \
          ORDER BY f.title, f.id",
         user.id,
         &folder
@@ -1938,25 +2343,30 @@ async fn list_entries(
             let mut builder = QueryBuilder::<Sqlite>::new(
                 "WITH article_rows AS ( \
                  SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
-                 e.content_html, ax.content_html AS full_text_html, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
+                 e.content_html, ax.content_html AS full_text_html, e.media_url, e.media_type, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
                  COALESCE(es.is_saved, FALSE) AS is_saved, s.user_id, e.rowid AS live_rowid, e.created_at AS sort_at \
                  FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
                  LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
                  LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
                  UNION ALL \
                  SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
-                 sa.content_html, sa.full_text_html, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, NULL AS live_rowid, sa.saved_at AS sort_at \
+                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, NULL AS live_rowid, sa.saved_at AS sort_at \
                  FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
                  JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
                  ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.content_html, a.full_text_html, \
-                 a.published_at, a.is_read, a.is_saved FROM article_rows a WHERE a.user_id = ",
+                 a.media_url, a.media_type, a.published_at, a.is_read, a.is_saved FROM article_rows a WHERE a.user_id = ",
             );
             builder.push_bind(user.id);
             if let Some(feed_id) = feed_id {
                 builder.push(" AND a.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = folder {
-                builder.push(" AND a.folder = ").push_bind(folder);
+                builder
+                    .push(" AND (a.folder = ")
+                    .push_bind(folder.clone())
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = a.user_id AND sf.feed_id = a.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             search::append_article_state_filter(&mut builder, state_filter).map_err(|_| {
                 ApiError::new(
@@ -2013,25 +2423,30 @@ async fn list_entries(
             let mut builder = QueryBuilder::<Postgres>::new(
                 "WITH article_rows AS ( \
                  SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
-                 e.content_html, ax.content_html AS full_text_html, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
+                 e.content_html, ax.content_html AS full_text_html, e.media_url, e.media_type, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
                  COALESCE(es.is_saved, FALSE) AS is_saved, s.user_id, e.created_at AS sort_at \
                  FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
                  LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
                  LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
                  UNION ALL \
                  SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
-                 sa.content_html, sa.full_text_html, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, sa.saved_at AS sort_at \
+                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, sa.saved_at AS sort_at \
                  FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
                  JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
                  ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.content_html, a.full_text_html, \
-                 a.published_at, a.is_read, a.is_saved FROM article_rows a WHERE a.user_id = ",
+                 a.media_url, a.media_type, a.published_at, a.is_read, a.is_saved FROM article_rows a WHERE a.user_id = ",
             );
             builder.push_bind(user.id);
             if let Some(feed_id) = feed_id {
                 builder.push(" AND a.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = folder {
-                builder.push(" AND a.folder = ").push_bind(folder);
+                builder
+                    .push(" AND (a.folder = ")
+                    .push_bind(folder.clone())
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = a.user_id AND sf.feed_id = a.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             search::append_pg_article_state_filter(&mut builder, state_filter).map_err(|_| {
                 ApiError::new(
@@ -2252,7 +2667,12 @@ async fn mark_all_read(
                 query.push(" AND s.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = input.folder.as_deref() {
-                query.push(" AND s.folder = ").push_bind(folder);
+                query
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             query.push(" AND COALESCE(es.is_read, FALSE) = FALSE");
             query.push(" ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = TRUE, updated_at = excluded.updated_at");
@@ -2275,7 +2695,12 @@ async fn mark_all_read(
                 snapshots.push(" AND s.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = input.folder.as_deref() {
-                snapshots.push(" AND s.folder = ").push_bind(folder);
+                snapshots
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             snapshots.push(")");
             snapshots
@@ -2303,7 +2728,12 @@ async fn mark_all_read(
                 query.push(" AND s.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = input.folder.as_deref() {
-                query.push(" AND s.folder = ").push_bind(folder);
+                query
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             query.push(" AND COALESCE(es.is_read, FALSE) = FALSE");
             query.push(" ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = TRUE, updated_at = excluded.updated_at");
@@ -2326,7 +2756,12 @@ async fn mark_all_read(
                 snapshots.push(" AND s.feed_id = ").push_bind(feed_id);
             }
             if let Some(folder) = input.folder.as_deref() {
-                snapshots.push(" AND s.folder = ").push_bind(folder);
+                snapshots
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
             }
             snapshots.push(")");
             snapshots
@@ -3665,6 +4100,40 @@ fn extract_article_content(html: &str, document_url: &str) -> Result<String, &'s
     Ok(sanitized)
 }
 
+fn extract_feed_media_enclosure(
+    entry: &feed_rs::model::Entry,
+    base_uri: &str,
+) -> (Option<String>, Option<String>) {
+    let base = Url::parse(base_uri).ok();
+    for media in &entry.media {
+        for content in &media.content {
+            let Some(mime) = content
+                .content_type
+                .as_ref()
+                .map(|m| m.to_string().to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if !mime.starts_with("audio/") && !mime.starts_with("video/") {
+                continue;
+            }
+            let Some(url) = content.url.as_ref().map(|u| u.as_str()) else {
+                continue;
+            };
+            let resolved = match &base {
+                Some(b) => b.join(url.trim()).ok().map(|u| u.to_string()),
+                None => Some(url.trim().to_owned()),
+            };
+            if let Some(candidate) = resolved
+                && let Some(safe) = safe_http_url(&candidate)
+            {
+                return (Some(safe), Some(mime));
+            }
+        }
+    }
+    (None, None)
+}
+
 fn extract_feed_media_image(entry: &feed_rs::model::Entry, base_uri: &str) -> Option<String> {
     let base = Url::parse(base_uri).ok()?;
     let validate_candidate = |raw: &str| -> Option<String> {
@@ -3848,6 +4317,7 @@ fn parse_feed_with_base_uri(
                     ));
                 }
             }
+            let (media_url, media_type) = extract_feed_media_enclosure(&entry, base_uri);
             let summary = entry
                 .summary
                 .map(|summary| clean_feed_summary(&summary.content))
@@ -3865,6 +4335,8 @@ fn parse_feed_with_base_uri(
                 author,
                 summary,
                 content_html,
+                media_url,
+                media_type,
                 published_at,
             }
         })
@@ -3976,6 +4448,7 @@ async fn upsert_feed(
          ON CONFLICT(url) DO UPDATE SET title = excluded.title, site_url = excluded.site_url, etag = excluded.etag, last_modified = excluded.last_modified, fetched_at = excluded.fetched_at, last_attempted_at = excluded.last_attempted_at, next_attempt_at = excluded.next_attempt_at, last_error = NULL", Uuid::new_v4().to_string(), url, &parsed.title, &parsed.site_url, &parsed.etag, &parsed.last_modified, fetched_at, fetched_at, fetched_at.saturating_add(poll_seconds))?;
     let feed_id: String = db_fetch_scalar!(&mut tx, _, "SELECT id FROM feeds WHERE url = $1", url)?;
     db_execute!(&mut tx, "INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(user_id, feed_id) DO UPDATE SET folder = excluded.folder", Uuid::new_v4().to_string(), user_id, &feed_id, folder, now())?;
+    db_execute!(&mut tx, "INSERT INTO subscription_folders (user_id, feed_id, folder, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, feed_id, folder) DO NOTHING", user_id, &feed_id, folder, now())?;
     persist_entries_in_connection(&mut tx, &feed_id, parsed.entries).await?;
     tx.commit().await?;
     Ok(feed_id)
@@ -3998,9 +4471,9 @@ async fn persist_entries_in_connection(
 ) -> Result<(), sqlx::Error> {
     for entry in entries {
         migrate_legacy_generated_guid(tx, feed_id, &entry).await?;
-        db_execute!(&mut *tx, "INSERT INTO entries (id, feed_id, guid, url, title, author, summary, content_html, published_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             ON CONFLICT(feed_id, guid) DO UPDATE SET url = excluded.url, title = excluded.title, author = excluded.author, summary = excluded.summary, content_html = excluded.content_html, published_at = excluded.published_at", Uuid::new_v4().to_string(), feed_id, entry.guid, entry.url, entry.title, entry.author, entry.summary, entry.content_html, entry.published_at, now())?;
+        db_execute!(&mut *tx, "INSERT INTO entries (id, feed_id, guid, url, title, author, summary, content_html, media_url, media_type, published_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             ON CONFLICT(feed_id, guid) DO UPDATE SET url = excluded.url, title = excluded.title, author = excluded.author, summary = excluded.summary, content_html = excluded.content_html, media_url = excluded.media_url, media_type = excluded.media_type, published_at = excluded.published_at", Uuid::new_v4().to_string(), feed_id, entry.guid, entry.url, entry.title, entry.author, entry.summary, entry.content_html, entry.media_url, entry.media_type, entry.published_at, now())?;
     }
     db_execute!(&mut *tx, "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
          SELECT p.user_id, e.id, p.is_read, p.is_saved, p.updated_at FROM pending_entry_states p \
