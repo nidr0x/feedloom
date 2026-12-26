@@ -3,11 +3,11 @@ import DOMPurify from "dompurify";
 import {
   AlertTriangle,
   Archive, ArrowDown, ArrowLeft, Bookmark, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight,
-  CircleHelp, Copy, ExternalLink, FileUp, Folder, Image as ImageIcon, ImageOff, Inbox, Pencil,
+  CircleHelp, Copy, ExternalLink, FileUp, Filter, Folder, Image as ImageIcon, ImageOff, Inbox, Layers, Pencil,
   LayoutGrid, List, LoaderCircle, LogOut, Menu, Moon, Newspaper, Plus, RefreshCw, Rows3,
   Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, X,
 } from "lucide-react";
-import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
+import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Board, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type FilterRule, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
 import { AddSubscriptionDialog } from "./components/AddSubscriptionDialog";
 import { createTranslator, getInitialLocale, getLocaleMeta, LANGUAGES, saveLocale, type LocaleCode, type Translator } from "./i18n";
 
@@ -356,6 +356,18 @@ function App() {
   const [healthFilter, setHealthFilter] = useState<"all" | "failing" | "inactive">("failing");
   const [healthSelectedIds, setHealthSelectedIds] = useState<string[]>([]);
   const [healthBusy, setHealthBusy] = useState(false);
+  const [boards, setBoards] = useState<Board[]>([]);
+  const [newBoardName, setNewBoardName] = useState("");
+  const [boardNoteDraft, setBoardNoteDraft] = useState("");
+  const [boardPickerId, setBoardPickerId] = useState("");
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [rules, setRules] = useState<FilterRule[]>([]);
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleField, setRuleField] = useState<FilterRule["match_field"]>("title");
+  const [ruleAction, setRuleAction] = useState<FilterRule["action"]>("mute");
+  const [rulesBusy, setRulesBusy] = useState(false);
+  const [markReadOnScroll, setMarkReadOnScroll] = useState(false);
+  const [dedupEnabled, setDedupEnabled] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [preferencesError, setPreferencesError] = useState("");
@@ -1870,6 +1882,18 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
             <button className="icon-button settings-button" aria-label={t("topbar.openSettings")} title={t("topbar.settings")} onClick={() => setSettingsOpen(true)}><Settings size={18} /></button>
             <button
               className="icon-button"
+              aria-label="Filter rules"
+              title="Filter rules"
+              onClick={() => {
+                setRulesOpen(true);
+                void api<FilterRule[]>("/api/rules").then(setRules).catch(() => {});
+                void api<Board[]>("/api/boards").then(setBoards).catch(() => {});
+              }}
+            >
+              <Filter size={18} />
+            </button>
+            <button
+              className="icon-button"
               aria-label="Feed health and cleanup"
               title="Feed health and cleanup"
               onClick={() => {
@@ -2314,6 +2338,40 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                 </select>
               </div>
               <p className="settings-copy">{t("settings.retentionNote")}</p>
+              <div className="settings-control">
+                <div><strong>Deduplicate articles</strong><span>Hide repeated URLs or titles and show a similar count.</span></div>
+                <button
+                  className={"settings-toggle" + (dedupEnabled ? " is-on" : "")}
+                  type="button"
+                  disabled={!preferencesLoaded || backupBusy}
+                  aria-pressed={dedupEnabled}
+                  onClick={() => {
+                    const next = !(preferenceDraftRef.current?.dedup_enabled ?? dedupEnabled);
+                    setDedupEnabled(next);
+                    updatePreference({ dedup_enabled: next });
+                  }}
+                >
+                  <Layers size={17} />
+                  <span>{dedupEnabled ? t("settings.enabled") : t("settings.disabled")}</span>
+                </button>
+              </div>
+              <div className="settings-control">
+                <div><strong>Mark as read on scroll</strong><span>Automatically mark items read while scrolling past them.</span></div>
+                <button
+                  className={"settings-toggle" + (markReadOnScroll ? " is-on" : "")}
+                  type="button"
+                  disabled={!preferencesLoaded || backupBusy}
+                  aria-pressed={markReadOnScroll}
+                  onClick={() => {
+                    const next = !(preferenceDraftRef.current?.mark_read_on_scroll ?? markReadOnScroll);
+                    setMarkReadOnScroll(next);
+                    updatePreference({ mark_read_on_scroll: next });
+                  }}
+                >
+                  <Check size={17} />
+                  <span>{markReadOnScroll ? t("settings.enabled") : t("settings.disabled")}</span>
+                </button>
+              </div>
               <div className="settings-control settings-retention-control">
                 <div><strong>{t("settings.refreshTitle")}</strong><span>{t("settings.refreshSub")}</span></div>
                 <select
@@ -2701,6 +2759,159 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                 Unsubscribe selected ({healthSelectedIds.length})
               </button>
             </div>
+          </section>
+        </div>
+      )}
+      {rulesOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !rulesBusy) setRulesOpen(false);
+        }}>
+          <section className="add-dialog" role="dialog" aria-modal="true" aria-labelledby="rules-title">
+            <div className="dialog-heading">
+              <div className="dialog-icon"><Filter size={18} /></div>
+              <button className="icon-button" aria-label="Close" onClick={() => setRulesOpen(false)} disabled={rulesBusy}><X size={18} /></button>
+            </div>
+            <p className="eyebrow">Automation</p>
+            <h2 id="rules-title">Mute &amp; priority rules</h2>
+            <form
+              className="rules-form"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (!rulePattern.trim()) return;
+                setRulesBusy(true);
+                try {
+                  const created = await api<FilterRule>("/api/rules", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      scope_type: "global",
+                      match_field: ruleField,
+                      pattern: rulePattern.trim(),
+                      action: ruleAction,
+                    }),
+                  });
+                  setRules((prev) => [created, ...prev]);
+                  setRulePattern("");
+                  await loadEntries();
+                } finally {
+                  setRulesBusy(false);
+                }
+              }}
+            >
+              <select value={ruleAction} onChange={(e) => setRuleAction(e.target.value as FilterRule["action"])} aria-label="Rule action">
+                <option value="mute">Mute</option>
+                <option value="priority">Priority</option>
+              </select>
+              <select value={ruleField} onChange={(e) => setRuleField(e.target.value as FilterRule["match_field"])} aria-label="Match field">
+                <option value="title">Title</option>
+                <option value="author">Author</option>
+                <option value="domain">Domain</option>
+                <option value="any">Any</option>
+              </select>
+              <input
+                type="text"
+                placeholder="Keyword or domain…"
+                value={rulePattern}
+                onChange={(e) => setRulePattern(e.target.value)}
+              />
+              <button type="submit" className="button button-primary" disabled={rulesBusy || !rulePattern.trim()}>Add rule</button>
+            </form>
+            {rules.length === 0 ? (
+              <p className="settings-copy">No filter rules yet.</p>
+            ) : (
+              <div className="rules-list">
+                {rules.map((rule) => (
+                  <div key={rule.id} className="rules-item">
+                    <div>
+                      <strong>{rule.action === "mute" ? "Mute" : "Priority"}</strong> · {rule.match_field} contains “{rule.pattern}”
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label="Delete rule"
+                      disabled={rulesBusy}
+                      onClick={async () => {
+                        setRulesBusy(true);
+                        try {
+                          await api(`/api/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+                          setRules((prev) => prev.filter((item) => item.id !== rule.id));
+                          await loadEntries();
+                        } finally {
+                          setRulesBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="board-bar" style={{ marginTop: 16 }}>
+              <strong>Boards ({boards.length})</strong>
+              <input
+                type="text"
+                placeholder="New board name…"
+                value={newBoardName}
+                onChange={(e) => setNewBoardName(e.target.value)}
+              />
+              <button
+                type="button"
+                className="button"
+                disabled={rulesBusy || !newBoardName.trim()}
+                onClick={async () => {
+                  setRulesBusy(true);
+                  try {
+                    const created = await api<Board>("/api/boards", {
+                      method: "POST",
+                      body: JSON.stringify({ name: newBoardName.trim() }),
+                    });
+                    setBoards((prev) => [...prev, created]);
+                    setNewBoardName("");
+                  } finally {
+                    setRulesBusy(false);
+                  }
+                }}
+              >
+                Create board
+              </button>
+            </div>
+            {boards.length > 0 && selectedEntry && (
+              <div className="board-bar">
+                <select value={boardPickerId || boards[0].id} onChange={(e) => setBoardPickerId(e.target.value)} aria-label="Board">
+                  {boards.map((board) => (
+                    <option key={board.id} value={board.id}>{board.name} ({board.entry_count})</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Optional note for current article…"
+                  value={boardNoteDraft}
+                  onChange={(e) => setBoardNoteDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={rulesBusy}
+                  onClick={async () => {
+                    const targetId = boardPickerId || boards[0].id;
+                    setRulesBusy(true);
+                    try {
+                      await api(`/api/boards/${encodeURIComponent(targetId)}/entries/${encodeURIComponent(selectedEntry.id)}`, {
+                        method: "POST",
+                        body: JSON.stringify({ note: boardNoteDraft.trim() || null }),
+                      });
+                      setBoardNoteDraft("");
+                      const refreshed = await api<Board[]>("/api/boards");
+                      setBoards(refreshed);
+                    } finally {
+                      setRulesBusy(false);
+                    }
+                  }}
+                >
+                  Save to board
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}
