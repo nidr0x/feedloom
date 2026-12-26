@@ -18,7 +18,7 @@ pub(crate) fn append_article_state_filter(
         "saved" => {
             query.push(" AND a.is_saved = TRUE");
         }
-        "read" => {
+        "read" | "recently_read" => {
             query.push(" AND a.is_read = TRUE");
         }
         "unread" => {
@@ -57,7 +57,7 @@ pub(crate) fn append_pg_article_state_filter(
         "saved" => {
             query.push(" AND a.is_saved = TRUE");
         }
-        "read" => {
+        "read" | "recently_read" => {
             query.push(" AND a.is_read = TRUE");
         }
         "unread" => {
