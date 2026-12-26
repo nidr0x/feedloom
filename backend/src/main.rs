@@ -247,6 +247,10 @@ struct EntryDto {
     published_at: Option<String>,
     is_read: bool,
     is_saved: bool,
+    #[sqlx(default)]
+    is_priority: bool,
+    #[sqlx(default)]
+    duplicate_count: i64,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +296,8 @@ struct PreferencesDto {
     article_retention_days: i64,
     keyboard_shortcuts_enabled: bool,
     feed_refresh_minutes: i64,
+    mark_read_on_scroll: bool,
+    dedup_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -304,6 +310,10 @@ struct PreferencesInput {
     keyboard_shortcuts_enabled: bool,
     #[serde(default)]
     feed_refresh_minutes: i64,
+    #[serde(default)]
+    mark_read_on_scroll: bool,
+    #[serde(default)]
+    dedup_enabled: bool,
 }
 
 #[derive(Serialize, FromRow)]
@@ -346,12 +356,65 @@ struct BulkEntryInput {
 struct ReadAllInput {
     feed_id: Option<String>,
     folder: Option<String>,
+    older_than_days: Option<i64>,
+    entry_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct MoveFeedInput {
     folder: Option<String>,
     folders: Option<Vec<String>>,
+    auto_full_text: Option<bool>,
+}
+
+#[derive(Serialize, FromRow)]
+struct BoardDto {
+    id: String,
+    name: String,
+    created_at: i64,
+    entry_count: i64,
+}
+
+#[derive(Deserialize)]
+struct CreateBoardInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct BoardEntryInput {
+    note: Option<String>,
+    highlights: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct BoardEntryDto {
+    #[serde(flatten)]
+    entry: EntryDto,
+    note: Option<String>,
+    highlights: Vec<String>,
+    added_at: i64,
+}
+
+#[derive(Serialize, FromRow)]
+struct FilterRuleDto {
+    id: String,
+    scope_type: String,
+    scope_value: Option<String>,
+    match_field: String,
+    pattern: String,
+    action: String,
+    target_board_id: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Deserialize)]
+struct CreateFilterRuleInput {
+    scope_type: Option<String>,
+    scope_value: Option<String>,
+    match_field: Option<String>,
+    pattern: String,
+    action: Option<String>,
+    target_board_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -746,6 +809,15 @@ fn app_router(state: AppState) -> Router {
         .route("/api/opml/export", get(export_opml))
         .route("/api/mcp/tokens", get(list_mcp_tokens).post(create_mcp_token))
         .route("/api/mcp/tokens/{token_id}", axum::routing::delete(revoke_mcp_token))
+        .route("/api/boards", get(list_boards).post(create_board))
+        .route("/api/boards/{board_id}", axum::routing::delete(delete_board))
+        .route("/api/boards/{board_id}/entries", get(list_board_entries))
+        .route(
+            "/api/boards/{board_id}/entries/{entry_id}",
+            post(upsert_board_entry).delete(remove_board_entry),
+        )
+        .route("/api/rules", get(list_filter_rules).post(create_filter_rule))
+        .route("/api/rules/{rule_id}", axum::routing::delete(delete_filter_rule))
         .route("/mcp", axum::routing::any(handle_remote_mcp))
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))
@@ -1083,7 +1155,7 @@ async fn get_preferences(
     let user = require_user(&state, &headers).await?;
     db_execute!(&state.pool, "INSERT INTO user_preferences (user_id) VALUES ($1) ON CONFLICT(user_id) DO NOTHING", user.id)
     .map_err(|_| ApiError::internal())?;
-    let preferences = db_fetch_one!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes FROM user_preferences WHERE user_id = $1", user.id)
+    let preferences = db_fetch_one!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, mark_read_on_scroll, dedup_enabled FROM user_preferences WHERE user_id = $1", user.id)
     .map_err(|_| ApiError::internal())?;
     Ok(Json(preferences))
 }
@@ -1113,8 +1185,8 @@ async fn save_preferences(
             "Feed refresh interval is invalid.",
         ));
     }
-    db_execute!(&state.pool, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, feed_refresh_minutes = excluded.feed_refresh_minutes, updated_at = excluded.updated_at", user.id, &input.theme, input.external_images_enabled, input.article_retention_days, input.keyboard_shortcuts_enabled, input.feed_refresh_minutes, now())
+    db_execute!(&state.pool, "INSERT INTO user_preferences (user_id, theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, mark_read_on_scroll, dedup_enabled, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, external_images_enabled = excluded.external_images_enabled, article_retention_days = excluded.article_retention_days, keyboard_shortcuts_enabled = excluded.keyboard_shortcuts_enabled, feed_refresh_minutes = excluded.feed_refresh_minutes, mark_read_on_scroll = excluded.mark_read_on_scroll, dedup_enabled = excluded.dedup_enabled, updated_at = excluded.updated_at", user.id, &input.theme, input.external_images_enabled, input.article_retention_days, input.keyboard_shortcuts_enabled, input.feed_refresh_minutes, input.mark_read_on_scroll, input.dedup_enabled, now())
     .map_err(|_| ApiError::internal())?;
     reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
         .await
@@ -1125,6 +1197,8 @@ async fn save_preferences(
         article_retention_days: input.article_retention_days,
         keyboard_shortcuts_enabled: input.keyboard_shortcuts_enabled,
         feed_refresh_minutes: input.feed_refresh_minutes,
+        mark_read_on_scroll: input.mark_read_on_scroll,
+        dedup_enabled: input.dedup_enabled,
     }))
 }
 
@@ -2167,9 +2241,13 @@ async fn move_feed(
     let folders = normalize_folders(input.folder.as_deref(), input.folders.as_deref());
     let primary_folder = folders[0].clone();
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
-    let moved =
+    let moved = if let Some(auto_ft) = input.auto_full_text {
+        db_execute!(&mut tx, "UPDATE subscriptions SET folder = $1, auto_full_text = $2 WHERE user_id = $3 AND feed_id = $4", &primary_folder, auto_ft, user.id, &feed_id)
+            .map_err(|_| ApiError::internal())?
+    } else {
         db_execute!(&mut tx, "UPDATE subscriptions SET folder = $1 WHERE user_id = $2 AND feed_id = $3", &primary_folder, user.id, &feed_id)
-            .map_err(|_| ApiError::internal())?;
+            .map_err(|_| ApiError::internal())?
+    };
     if moved == 0 {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Feed not found."));
     }
@@ -2494,13 +2572,33 @@ async fn list_entries(
                 .await
                 .map_err(|_| ApiError::internal())?
         }
-    }
-    .into_iter()
-    .map(|mut entry| {
-        entry.summary = entry.summary.map(|summary| clean_feed_summary(&summary));
-        entry
-    })
-    .collect();
+    };
+    let entries: Vec<EntryDto> = entries
+        .into_iter()
+        .map(|mut entry| {
+            entry.summary = entry.summary.map(|summary| clean_feed_summary(&summary));
+            entry
+        })
+        .collect();
+    let rules = db_fetch_all!(
+        &state.pool,
+        FilterRuleDto,
+        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
+         FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
+        user.id
+    )
+    .unwrap_or_default();
+    let dedup_enabled: bool = db_fetch_optional_scalar!(
+        &state.pool,
+        _,
+        "SELECT dedup_enabled FROM user_preferences WHERE user_id = $1",
+        user.id
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    let apply_mute = !matches!(state_filter, "saved" | "recently_read");
+    let entries = apply_rules_and_dedup(entries, &rules, apply_mute, dedup_enabled);
     Ok(Json(entries))
 }
 
@@ -2801,7 +2899,7 @@ async fn export_backup(
     let saved_articles = db_fetch_all!(&state.pool, BackupExportSavedArticle, "SELECT feed_url, feed_title, folder, guid, url, title, author, summary, content_html, full_text_html, published_at, is_read \
          FROM saved_articles WHERE user_id = $1 ORDER BY COALESCE(published_at, '') DESC, saved_at DESC", user.id)
     .map_err(|_| ApiError::internal())?;
-    let preferences = db_fetch_optional!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes FROM user_preferences WHERE user_id = $1", user.id)
+    let preferences = db_fetch_optional!(&state.pool, PreferencesDto, "SELECT theme, external_images_enabled, article_retention_days, keyboard_shortcuts_enabled, feed_refresh_minutes, mark_read_on_scroll, dedup_enabled FROM user_preferences WHERE user_id = $1", user.id)
     .map_err(|_| ApiError::internal())?
     .unwrap_or(PreferencesDto {
         theme: "light".to_owned(),
@@ -2809,6 +2907,8 @@ async fn export_backup(
         article_retention_days: 0,
         keyboard_shortcuts_enabled: true,
         feed_refresh_minutes: 0,
+        mark_read_on_scroll: false,
+        dedup_enabled: false,
     });
     let backup = BackupDocument {
         version: 1,
@@ -4824,4 +4924,394 @@ async fn update_feed(
         tracing::warn!(feed_id = %feed_id, error = %err, "Failed to update feed in database");
         "The feed could not be updated."
     })
+}
+
+async fn list_boards(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BoardDto>>, ApiError> {
+    let user = require_user(&state, &headers).await?;
+    let boards = db_fetch_all!(
+        &state.pool,
+        BoardDto,
+        "SELECT b.id, b.name, b.created_at, COUNT(be.entry_id) AS entry_count \
+         FROM boards b LEFT JOIN board_entries be ON be.board_id = b.id AND be.user_id = b.user_id \
+         WHERE b.user_id = $1 GROUP BY b.id, b.name, b.created_at ORDER BY b.name",
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(Json(boards))
+}
+
+async fn create_board(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateBoardInput>,
+) -> Result<Json<BoardDto>, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 80 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Board name must be between 1 and 80 characters.",
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let created_at = now();
+    db_execute!(
+        &state.pool,
+        "INSERT INTO boards (id, user_id, name, created_at) VALUES ($1, $2, $3, $4)",
+        &id,
+        user.id,
+        name,
+        created_at
+    )
+    .map_err(|_| ApiError::new(StatusCode::CONFLICT, "A board with that name already exists."))?;
+    Ok(Json(BoardDto {
+        id,
+        name: name.to_owned(),
+        created_at,
+        entry_count: 0,
+    }))
+}
+
+async fn delete_board(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(board_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let deleted = db_execute!(
+        &state.pool,
+        "DELETE FROM boards WHERE id = $1 AND user_id = $2",
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if deleted == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Board not found."));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(FromRow)]
+struct BoardEntryMetaRow {
+    entry_id: String,
+    note: Option<String>,
+    highlights_json: Option<String>,
+    added_at: i64,
+}
+
+async fn list_board_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(board_id): Path<String>,
+) -> Result<Json<Vec<BoardEntryDto>>, ApiError> {
+    let user = require_user(&state, &headers).await?;
+    let exists: bool = db_fetch_scalar!(
+        &state.pool,
+        _,
+        "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if !exists {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Board not found."));
+    }
+    let metas = db_fetch_all!(
+        &state.pool,
+        BoardEntryMetaRow,
+        "SELECT entry_id, note, highlights_json, added_at FROM board_entries WHERE board_id = $1 AND user_id = $2 ORDER BY added_at DESC",
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    let mut results = Vec::new();
+    for meta in metas {
+        let entry = db_fetch_optional!(
+            &state.pool,
+            EntryDto,
+            "SELECT e.id, e.feed_id, f.title AS feed_title, e.title, e.url, e.author, e.summary, e.content_html, ax.content_html AS full_text_html, e.media_url, e.media_type, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, COALESCE(es.is_saved, FALSE) AS is_saved \
+             FROM entries e JOIN feeds f ON f.id = e.feed_id \
+             LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = $1 \
+             LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
+             WHERE e.id = $2",
+            user.id,
+            &meta.entry_id
+        )
+        .map_err(|_| ApiError::internal())?;
+        if let Some(entry) = entry {
+            let highlights: Vec<String> = meta
+                .highlights_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            results.push(BoardEntryDto {
+                entry,
+                note: meta.note,
+                highlights,
+                added_at: meta.added_at,
+            });
+        }
+    }
+    Ok(Json(results))
+}
+
+async fn upsert_board_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((board_id, entry_id)): Path<(String, String)>,
+    Json(input): Json<BoardEntryInput>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let exists: bool = db_fetch_scalar!(
+        &state.pool,
+        _,
+        "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if !exists {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Board not found."));
+    }
+    let highlights_json = input
+        .highlights
+        .as_ref()
+        .and_then(|h| serde_json::to_string(h).ok());
+    let note = input
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    db_execute!(
+        &state.pool,
+        "INSERT INTO board_entries (board_id, user_id, entry_id, note, highlights_json, added_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (board_id, entry_id) DO UPDATE SET note = excluded.note, highlights_json = excluded.highlights_json, added_at = excluded.added_at",
+        &board_id,
+        user.id,
+        &entry_id,
+        note,
+        highlights_json,
+        now()
+    )
+    .map_err(|_| ApiError::internal())?;
+    db_execute!(
+        &state.pool,
+        "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
+         VALUES ($1, $2, FALSE, TRUE, $3) \
+         ON CONFLICT (user_id, entry_id) DO UPDATE SET is_saved = TRUE, updated_at = excluded.updated_at",
+        user.id,
+        &entry_id,
+        now()
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_board_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((board_id, entry_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    db_execute!(
+        &state.pool,
+        "DELETE FROM board_entries WHERE board_id = $1 AND user_id = $2 AND entry_id = $3",
+        &board_id,
+        user.id,
+        &entry_id
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_filter_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<FilterRuleDto>>, ApiError> {
+    let user = require_user(&state, &headers).await?;
+    let rules = db_fetch_all!(
+        &state.pool,
+        FilterRuleDto,
+        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
+         FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(Json(rules))
+}
+
+async fn create_filter_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateFilterRuleInput>,
+) -> Result<Json<FilterRuleDto>, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let pattern = input.pattern.trim();
+    if pattern.is_empty() || pattern.len() > 200 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Rule pattern must be between 1 and 200 characters.",
+        ));
+    }
+    let scope_type = input.scope_type.as_deref().unwrap_or("global");
+    if !matches!(scope_type, "global" | "folder" | "feed") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid rule scope."));
+    }
+    let match_field = input.match_field.as_deref().unwrap_or("title");
+    if !matches!(match_field, "title" | "author" | "domain" | "any") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid match field."));
+    }
+    let action = input.action.as_deref().unwrap_or("mute");
+    if !matches!(action, "mute" | "priority") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid rule action."));
+    }
+    let id = Uuid::new_v4().to_string();
+    let created_at = now();
+    let scope_value = input
+        .scope_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    db_execute!(
+        &state.pool,
+        "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        &id,
+        user.id,
+        scope_type,
+        &scope_value,
+        match_field,
+        pattern,
+        action,
+        &input.target_board_id,
+        created_at
+    )
+    .map_err(|_| ApiError::internal())?;
+    Ok(Json(FilterRuleDto {
+        id,
+        scope_type: scope_type.to_owned(),
+        scope_value,
+        match_field: match_field.to_owned(),
+        pattern: pattern.to_owned(),
+        action: action.to_owned(),
+        target_board_id: input.target_board_id,
+        created_at,
+    }))
+}
+
+async fn delete_filter_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let deleted = db_execute!(
+        &state.pool,
+        "DELETE FROM filter_rules WHERE id = $1 AND user_id = $2",
+        &rule_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if deleted == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Rule not found."));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn entry_matches_rule(entry: &EntryDto, rule: &FilterRuleDto) -> bool {
+    if rule.scope_type == "feed"
+        && rule.scope_value.as_deref() != Some(entry.feed_id.as_str())
+    {
+        return false;
+    }
+    let needle = rule.pattern.to_ascii_lowercase();
+    match rule.match_field.as_str() {
+        "title" => entry.title.to_ascii_lowercase().contains(&needle),
+        "author" => entry
+            .author
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(&needle),
+        "domain" => entry
+            .url
+            .as_deref()
+            .and_then(|u| Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h.contains(&needle)),
+        _ => {
+            entry.title.to_ascii_lowercase().contains(&needle)
+                || entry
+                    .author
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+                || entry
+                    .summary
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        }
+    }
+}
+
+fn apply_rules_and_dedup(
+    entries: Vec<EntryDto>,
+    rules: &[FilterRuleDto],
+    apply_mute: bool,
+    dedup_enabled: bool,
+) -> Vec<EntryDto> {
+    let mut result: Vec<EntryDto> = Vec::new();
+    let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for mut entry in entries {
+        let mut muted = false;
+        for rule in rules {
+            if entry_matches_rule(&entry, rule) {
+                if rule.action == "mute" && apply_mute {
+                    muted = true;
+                    break;
+                } else if rule.action == "priority" {
+                    entry.is_priority = true;
+                }
+            }
+        }
+        if muted {
+            continue;
+        }
+        if dedup_enabled {
+            let key = entry
+                .url
+                .as_deref()
+                .and_then(|u| Url::parse(u).ok())
+                .map(|u| {
+                    format!(
+                        "{}{}",
+                        u.origin().ascii_serialization(),
+                        u.path().trim_end_matches('/')
+                    )
+                })
+                .unwrap_or_else(|| entry.title.trim().to_ascii_lowercase());
+            if let Some(&idx) = seen_keys.get(&key) {
+                result[idx].duplicate_count += 1;
+                continue;
+            }
+            seen_keys.insert(key, result.len());
+        }
+        result.push(entry);
+    }
+    result
 }

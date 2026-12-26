@@ -42,6 +42,7 @@ export type Feed = {
   consecutive_failures?: number;
   articles_per_week: number;
   latest_entry_at?: string | null;
+  auto_full_text?: boolean;
   layout_mode?: "compact" | "magazine" | "cards" | null;
   layout_density?: "compact" | "comfortable" | null;
 };
@@ -59,6 +60,26 @@ export type Preferences = {
   article_retention_days: 0 | 90 | 180 | 365;
   keyboard_shortcuts_enabled: boolean;
   feed_refresh_minutes: FeedRefreshMinutes;
+  mark_read_on_scroll?: boolean;
+  dedup_enabled?: boolean;
+};
+
+export type Board = {
+  id: string;
+  name: string;
+  created_at: number;
+  entry_count: number;
+};
+
+export type FilterRule = {
+  id: string;
+  scope_type: "global" | "folder" | "feed";
+  scope_value?: string | null;
+  match_field: "title" | "author" | "domain" | "any";
+  pattern: string;
+  action: "mute" | "priority";
+  target_board_id?: string | null;
+  created_at: number;
 };
 
 export type RefreshFolderResult = {
@@ -84,6 +105,10 @@ export type Entry = {
   published_at?: string | null;
   is_read: boolean;
   is_saved: boolean;
+  is_priority?: boolean;
+  duplicate_count?: number;
+  note?: string | null;
+  highlights?: string[];
 };
 
 export type AccountBackup = {
