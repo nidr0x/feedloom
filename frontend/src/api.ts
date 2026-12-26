@@ -33,6 +33,7 @@ export type Feed = {
   url: string;
   site_url?: string | null;
   folder: string;
+  folders: string[];
   unread_count: number;
   last_updated_at?: number | null;
   last_attempted_at?: number | null;
@@ -40,6 +41,7 @@ export type Feed = {
   last_error?: string | null;
   consecutive_failures?: number;
   articles_per_week: number;
+  latest_entry_at?: string | null;
   layout_mode?: "compact" | "magazine" | "cards" | null;
   layout_density?: "compact" | "comfortable" | null;
 };
@@ -77,6 +79,8 @@ export type Entry = {
   summary?: string | null;
   content_html?: string | null;
   full_text_html?: string | null;
+  media_url?: string | null;
+  media_type?: string | null;
   published_at?: string | null;
   is_read: boolean;
   is_saved: boolean;

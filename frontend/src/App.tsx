@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import DOMPurify from "dompurify";
 import {
+  AlertTriangle,
   Archive, ArrowDown, ArrowLeft, Bookmark, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight,
   CircleHelp, Copy, ExternalLink, FileUp, Folder, Image as ImageIcon, ImageOff, Inbox, Pencil,
   LayoutGrid, List, LoaderCircle, LogOut, Menu, Moon, Newspaper, Plus, RefreshCw, Rows3,
@@ -351,6 +352,10 @@ function App() {
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthFilter, setHealthFilter] = useState<"all" | "failing" | "inactive">("failing");
+  const [healthSelectedIds, setHealthSelectedIds] = useState<string[]>([]);
+  const [healthBusy, setHealthBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
   const [preferencesError, setPreferencesError] = useState("");
@@ -1106,11 +1111,128 @@ function App() {
     return thumbnails;
   }, [activeLayoutMode, externalImagesAllowed, feedsById, filteredEntries]);
 
+function extractYouTubeVideoId(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "youtu.be") {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host === "youtube.com" || host === "www.youtube.com" || host === "m.youtube.com") {
+      const v = parsed.searchParams.get("v");
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      if ((segments[0] === "shorts" || segments[0] === "embed") && segments[1] && /^[A-Za-z0-9_-]{11}$/.test(segments[1])) {
+        return segments[1];
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function EntryMediaPlayer({ entry }: { entry: Entry }) {
+  const mediaUrl = safeHttpUrl(entry.media_url);
+  const mediaType = (entry.media_type || "").toLowerCase();
+  const youtubeId = extractYouTubeVideoId(entry.url);
+
+  if (mediaUrl && mediaType.startsWith("audio/")) {
+    return (
+      <div className="reader-media reader-media-audio">
+        <audio controls preload="none" src={mediaUrl}>
+          <a href={mediaUrl} target="_blank" rel="noopener noreferrer">{mediaUrl}</a>
+        </audio>
+      </div>
+    );
+  }
+  if (mediaUrl && mediaType.startsWith("video/")) {
+    return (
+      <div className="reader-media reader-media-video">
+        <video controls preload="metadata" src={mediaUrl} />
+      </div>
+    );
+  }
+  if (youtubeId) {
+    return (
+      <div className="reader-media reader-media-embed">
+        <iframe
+          src={`https://www.youtube-nocookie.com/embed/${youtubeId}`}
+          title={entry.title}
+          loading="lazy"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          allowFullScreen
+        />
+      </div>
+    );
+  }
+  return null;
+}
+
+  const isFeedFailing = (feed: Feed) =>
+    (feed.consecutive_failures ?? 0) > 0 || Boolean(feed.last_error);
+
+  const isFeedInactive = (feed: Feed) => {
+    const cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
+    const latest = feed.latest_entry_at ? Date.parse(feed.latest_entry_at) : NaN;
+    if (!Number.isNaN(latest)) return latest < cutoff;
+    if (feed.last_updated_at) return feed.last_updated_at * 1000 < cutoff;
+    return false;
+  };
+
+  const failingFeedsCount = useMemo(
+    () => feeds.filter((feed) => (feed.consecutive_failures ?? 0) > 0 || Boolean(feed.last_error)).length,
+    [feeds],
+  );
+
+  const healthFilteredFeeds = useMemo(() => {
+    if (healthFilter === "failing") return feeds.filter(isFeedFailing);
+    if (healthFilter === "inactive") return feeds.filter(isFeedInactive);
+    return feeds;
+  }, [feeds, healthFilter]);
+
+  const handleHealthRetrySelected = async () => {
+    if (healthSelectedIds.length === 0) return;
+    setHealthBusy(true);
+    try {
+      await Promise.allSettled(
+        healthSelectedIds.map((id) => api(`/api/feeds/${encodeURIComponent(id)}/refresh`, { method: "POST" })),
+      );
+      await loadFeeds();
+    } finally {
+      setHealthBusy(false);
+    }
+  };
+
+  const handleHealthDeleteSelected = async () => {
+    if (healthSelectedIds.length === 0) return;
+    setHealthBusy(true);
+    try {
+      await api("/api/feeds/bulk-delete", {
+        method: "POST",
+        body: JSON.stringify({ feed_ids: healthSelectedIds }),
+      });
+      setHealthSelectedIds([]);
+      await loadFeeds();
+      await loadEntries();
+    } finally {
+      setHealthBusy(false);
+    }
+  };
+
   const groupedFeeds = useMemo(() => {
     const result = new Map<string, Feed[]>();
     for (const feed of feeds) {
-      const folder = feed.folder || "Inbox";
-      result.set(folder, [...(result.get(folder) || []), feed]);
+      const folderList = feed.folders && feed.folders.length > 0 ? feed.folders : [feed.folder || "Inbox"];
+      for (const rawFolder of folderList) {
+        const folder = rawFolder || "Inbox";
+        const existing = result.get(folder) || [];
+        if (!existing.some((item) => item.id === feed.id)) {
+          result.set(folder, [...existing, feed]);
+        }
+      }
     }
     return Array.from(result.entries());
   }, [feeds]);
@@ -1518,6 +1640,7 @@ function App() {
         </div>
         <div className="privacy-note"><ShieldCheck size={15} /><span>{!preferencesLoaded ? t("reader.privacyLoading") : externalImagesEnabled ? t("reader.privacyProxied") : t("reader.privacyDisabled")}</span></div>
         {fullTextError?.entryId === entry.id && <p className="field-error reader-error" role="alert">{fullTextError.message}</p>}
+        <EntryMediaPlayer entry={entry} />
         {readerHtml ? (
           <div className="reader-content" dangerouslySetInnerHTML={{ __html: readerHtml }} />
         ) : (
@@ -1745,6 +1868,18 @@ function App() {
               {keyboardShortcutsEnabled && <kbd>/</kbd>}
             </label>
             <button className="icon-button settings-button" aria-label={t("topbar.openSettings")} title={t("topbar.settings")} onClick={() => setSettingsOpen(true)}><Settings size={18} /></button>
+            <button
+              className="icon-button"
+              aria-label="Feed health and cleanup"
+              title="Feed health and cleanup"
+              onClick={() => {
+                setHealthSelectedIds([]);
+                setHealthOpen(true);
+              }}
+            >
+              <AlertTriangle size={18} />
+              {failingFeedsCount > 0 && <span className="health-badge">{failingFeedsCount}</span>}
+            </button>
             <button className="icon-button help-button" aria-label={t("topbar.help")} title={t("topbar.help")} onClick={() => setHelpOpen(true)}><CircleHelp size={18} /></button>
           </div>
         </header>
@@ -2077,6 +2212,7 @@ function App() {
                   </div>
                   <div className="privacy-note"><ShieldCheck size={15} /><span>{!preferencesLoaded ? t("reader.privacyLoading") : externalImagesEnabled ? t("reader.privacyProxied") : t("reader.privacyDisabled")}</span></div>
                   {fullTextError?.entryId === selectedEntry.id && <p className="field-error reader-error" role="alert">{fullTextError.message}</p>}
+                  <EntryMediaPlayer entry={selectedEntry} />
                   {readerHtml ? (
                     <div className="reader-content" dangerouslySetInnerHTML={{ __html: readerHtml }} />
                   ) : (
@@ -2489,6 +2625,82 @@ function App() {
               <div><span>{t("feed.markRead")}</span><span><kbd>Shift</kbd> <kbd>A</kbd></span></div>
             </div>
             {!keyboardShortcutsEnabled && <p className="settings-copy">{t("help.disabledNote")}</p>}
+          </section>
+        </div>
+      )}
+      {healthOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !healthBusy) setHealthOpen(false);
+        }}>
+          <section className="add-dialog" role="dialog" aria-modal="true" aria-labelledby="health-title">
+            <div className="dialog-heading">
+              <div className="dialog-icon"><AlertTriangle size={18} /></div>
+              <button className="icon-button" aria-label="Close" onClick={() => setHealthOpen(false)} disabled={healthBusy}><X size={18} /></button>
+            </div>
+            <p className="eyebrow">Maintenance</p>
+            <h2 id="health-title">Feed health &amp; cleanup</h2>
+            <div className="health-tabs" role="tablist">
+              <FilterButton label={`Failing (${feeds.filter(isFeedFailing).length})`} selected={healthFilter === "failing"} onClick={() => { setHealthFilter("failing"); setHealthSelectedIds([]); }} />
+              <FilterButton label={`Inactive >6m (${feeds.filter(isFeedInactive).length})`} selected={healthFilter === "inactive"} onClick={() => { setHealthFilter("inactive"); setHealthSelectedIds([]); }} />
+              <FilterButton label={`All (${feeds.length})`} selected={healthFilter === "all"} onClick={() => { setHealthFilter("all"); setHealthSelectedIds([]); }} />
+            </div>
+            {healthFilteredFeeds.length === 0 ? (
+              <p className="settings-copy">No feeds match this filter.</p>
+            ) : (
+              <>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={healthSelectedIds.length > 0 && healthSelectedIds.length === healthFilteredFeeds.length}
+                    onChange={(event) => {
+                      setHealthSelectedIds(
+                        event.target.checked ? healthFilteredFeeds.map((f) => f.id) : [],
+                      );
+                    }}
+                  />
+                  Select all ({healthFilteredFeeds.length})
+                </label>
+                <div className="health-list">
+                  {healthFilteredFeeds.map((feed) => {
+                    const checked = healthSelectedIds.includes(feed.id);
+                    return (
+                      <label key={feed.id} className="health-item">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(event) => {
+                            setHealthSelectedIds((prev) =>
+                              event.target.checked
+                                ? [...prev, feed.id]
+                                : prev.filter((id) => id !== feed.id),
+                            );
+                          }}
+                        />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontWeight: 600, fontSize: 14 }}>{feed.title}</div>
+                          <div className="health-item-meta">
+                            {(feed.folders?.length ? feed.folders : [feed.folder]).join(", ")} · {feed.url}
+                          </div>
+                          {feed.last_error && (
+                            <div className="health-item-error">
+                              {feed.consecutive_failures ?? 0} failures: {feed.last_error}
+                            </div>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+            <div className="dialog-actions">
+              <button type="button" className="button" disabled={healthBusy || healthSelectedIds.length === 0} onClick={() => void handleHealthRetrySelected()}>
+                Retry selected ({healthSelectedIds.length})
+              </button>
+              <button type="button" className="button button-primary" disabled={healthBusy || healthSelectedIds.length === 0} onClick={() => void handleHealthDeleteSelected()}>
+                Unsubscribe selected ({healthSelectedIds.length})
+              </button>
+            </div>
           </section>
         </div>
       )}
