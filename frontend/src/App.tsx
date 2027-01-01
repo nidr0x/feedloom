@@ -3,16 +3,77 @@ import DOMPurify from "dompurify";
 import {
   AlertTriangle,
   Archive, ArrowDown, ArrowLeft, Bookmark, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight,
-  CircleHelp, Copy, ExternalLink, FileUp, Filter, Folder, Image as ImageIcon, ImageOff, Inbox, Layers, Pencil,
+  CircleHelp, Clock, Copy, ExternalLink, FileUp, Filter, Folder, Highlighter, Image as ImageIcon, ImageOff, Inbox, Layers, Pencil,
   LayoutGrid, List, LoaderCircle, LogOut, Menu, Moon, Newspaper, Plus, RefreshCw, Rows3,
-  Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, X,
+  Rss, Search, Settings, ShieldCheck, Star, Sun, Trash2, Type, X,
 } from "lucide-react";
-import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Board, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type FilterRule, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
+import { api, safeHttpUrl, type AccountBackup, type BackupImportResult, type Board, type BoardEntry, type CreatedMcpToken, type Entry, type Feed, type FeedCandidate, type FeedRefreshMinutes, type FeedViewPreference, type FilterRule, type McpToken, type Preferences, type RefreshFolderResult, type Session } from "./api";
 import { AddSubscriptionDialog } from "./components/AddSubscriptionDialog";
 import { createTranslator, getInitialLocale, getLocaleMeta, LANGUAGES, saveLocale, type LocaleCode, type Translator } from "./i18n";
 
 type ViewKey = string;
-type EntryFilter = "all" | "unread" | "read" | "saved";
+type EntryFilter = "all" | "unread" | "read" | "recently_read" | "saved";
+type ReaderFont = "sans" | "serif" | "mono";
+type ReaderSize = "sm" | "md" | "lg";
+type ReaderWidth = "narrow" | "normal" | "wide";
+
+const TYPOGRAPHY_STORAGE_KEY = "feedloom:reader-typography";
+
+function loadReaderTypography(): { font: ReaderFont; size: ReaderSize; width: ReaderWidth } {
+  try {
+    const raw = localStorage.getItem(TYPOGRAPHY_STORAGE_KEY);
+    if (!raw) return { font: "sans", size: "md", width: "normal" };
+    const parsed = JSON.parse(raw) as Partial<{ font: ReaderFont; size: ReaderSize; width: ReaderWidth }>;
+    return {
+      font: parsed.font === "serif" || parsed.font === "mono" ? parsed.font : "sans",
+      size: parsed.size === "sm" || parsed.size === "lg" ? parsed.size : "md",
+      width: parsed.width === "narrow" || parsed.width === "wide" ? parsed.width : "normal",
+    };
+  } catch {
+    return { font: "sans", size: "md", width: "normal" };
+  }
+}
+
+function applyHighlightsToHtml(html: string, highlights?: string[]): string {
+  if (!html || !highlights || highlights.length === 0 || typeof DOMParser === "undefined") return html;
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const needles = highlights.map((h) => h.trim()).filter((h) => h.length >= 2);
+    if (needles.length === 0) return html;
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current) {
+      if (current.nodeType === Node.TEXT_NODE && current.parentElement?.tagName !== "MARK") {
+        textNodes.push(current as Text);
+      }
+      current = walker.nextNode();
+    }
+    for (const node of textNodes) {
+      const text = node.nodeValue || "";
+      const lower = text.toLowerCase();
+      for (const needle of needles) {
+        const idx = lower.indexOf(needle.toLowerCase());
+        if (idx === -1) continue;
+        const before = text.slice(0, idx);
+        const match = text.slice(idx, idx + needle.length);
+        const after = text.slice(idx + needle.length);
+        const frag = doc.createDocumentFragment();
+        if (before) frag.appendChild(doc.createTextNode(before));
+        const mark = doc.createElement("mark");
+        mark.className = "reader-highlight";
+        mark.textContent = match;
+        frag.appendChild(mark);
+        if (after) frag.appendChild(doc.createTextNode(after));
+        node.parentNode?.replaceChild(frag, node);
+        break;
+      }
+    }
+    return doc.body.innerHTML;
+  } catch {
+    return html;
+  }
+}
 type LayoutMode = "compact" | "magazine" | "cards";
 type LayoutDensity = "compact" | "comfortable";
 type ThemeMode = "light" | "dark";
@@ -360,6 +421,12 @@ function App() {
   const [newBoardName, setNewBoardName] = useState("");
   const [boardNoteDraft, setBoardNoteDraft] = useState("");
   const [boardPickerId, setBoardPickerId] = useState("");
+  const [undoReadIds, setUndoReadIds] = useState<string[]>([]);
+  const [highlightDraft, setHighlightDraft] = useState("");
+  const [typographyOpen, setTypographyOpen] = useState(false);
+  const [readerFont, setReaderFont] = useState<ReaderFont>(() => loadReaderTypography().font);
+  const [readerSize, setReaderSize] = useState<ReaderSize>(() => loadReaderTypography().size);
+  const [readerWidth, setReaderWidth] = useState<ReaderWidth>(() => loadReaderTypography().width);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [rules, setRules] = useState<FilterRule[]>([]);
   const [rulePattern, setRulePattern] = useState("");
@@ -449,6 +516,12 @@ function App() {
   const activeFolderName = activeView.startsWith("folder:")
     ? activeView.slice("folder:".length)
     : undefined;
+  const activeBoardId = activeView.startsWith("board:")
+    ? activeView.slice("board:".length)
+    : undefined;
+  const activeBoard = activeBoardId
+    ? boards.find((board) => board.id === activeBoardId)
+    : undefined;
   const activeFeed = selectedFeedId ? feedsById.get(selectedFeedId) : undefined;
   const activeFolderFeeds = activeFolderName
     ? feeds.filter((feed) => feed.folder === activeFolderName)
@@ -459,11 +532,16 @@ function App() {
   const filter: EntryFilter = activeFeed
     ? feedFilter
     : activeFolderName ? feedFilter
-    : activeView === "saved" ? "saved" : activeView === "all" ? "all" : activeView === "read" ? "read" : "unread";
+    : activeView === "saved" ? "saved"
+    : activeView === "all" ? "all"
+    : activeView === "read" ? "read"
+    : activeView === "recently_read" ? "recently_read"
+    : "unread";
   const queryKey = JSON.stringify({
     view: activeView,
     feed: selectedFeedId || null,
     folder: activeFolderName || null,
+    board: activeBoardId || null,
     state: filter,
     search: debouncedSearch,
     date: dateFilter,
@@ -519,6 +597,14 @@ function App() {
     feedViewWriteChainsRef.current.set(feedId, settled);
   }, [loadFeeds, t]);
 
+  const loadBoards = useCallback(async () => {
+    try {
+      setBoards(await api<Board[]>("/api/boards"));
+    } catch {
+      // Non-blocking: boards can be loaded later.
+    }
+  }, []);
+
   const loadPreferences = useCallback(async () => {
     setPreferencesError("");
     const requestId = ++preferenceLoadRequestRef.current;
@@ -532,6 +618,8 @@ function App() {
       setArticleRetentionDays(saved.article_retention_days);
       setFeedRefreshMinutes(saved.feed_refresh_minutes);
       setKeyboardShortcutsEnabled(saved.keyboard_shortcuts_enabled);
+      setDedupEnabled(Boolean(saved.dedup_enabled));
+      setMarkReadOnScroll(Boolean(saved.mark_read_on_scroll));
       setPreferencesLoaded(true);
     } catch (error) {
       if (requestId !== preferenceLoadRequestRef.current) return;
@@ -582,6 +670,8 @@ function App() {
     setArticleRetentionDays(next.article_retention_days);
     setFeedRefreshMinutes(next.feed_refresh_minutes);
     setKeyboardShortcutsEnabled(next.keyboard_shortcuts_enabled);
+    setDedupEnabled(Boolean(next.dedup_enabled));
+    setMarkReadOnScroll(Boolean(next.mark_read_on_scroll));
     enqueuePreferenceSave();
   }, [enqueuePreferenceSave, preferencesLoaded]);
 
@@ -589,9 +679,39 @@ function App() {
     const requestId = ++entryRequestRef.current;
     setBusy(true);
     setPageNotice("");
+    setUndoReadIds([]);
+    if (activeBoardId) {
+      try {
+        const boardEntries = await api<BoardEntry[]>(
+          `/api/boards/${encodeURIComponent(activeBoardId)}/entries`,
+          { signal },
+        );
+        if (requestId !== entryRequestRef.current) return;
+        const mapped: Entry[] = boardEntries.map((item) => ({
+          ...item.entry,
+          note: item.note ?? null,
+          highlights: item.highlights ?? [],
+        }));
+        setEntries(mapped);
+        setEntriesQueryKey(queryKey);
+        setHasNextPage(false);
+        setSelectedEntry((current) =>
+          current ? mapped.find((entry) => entry.id === current.id) || current : null,
+        );
+      } catch (error) {
+        if (requestId !== entryRequestRef.current || (error instanceof Error && error.name === "AbortError")) return;
+        setEntries([]);
+        setEntriesQueryKey(queryKey);
+        setHasNextPage(false);
+        setPageNotice(error instanceof Error ? error.message : t("error.loadEntries"));
+      } finally {
+        if (requestId === entryRequestRef.current) setBusy(false);
+      }
+      return;
+    }
     const params = new URLSearchParams({
       state: filter,
-      sort: sortOrder,
+      sort: filter === "recently_read" ? "recent_read" : sortOrder,
       limit: String(PAGE_SIZE + 1),
       offset: String(page * PAGE_SIZE),
     });
@@ -625,7 +745,7 @@ function App() {
     } finally {
       if (requestId === entryRequestRef.current) setBusy(false);
     }
-  }, [activeFolderName, dateFilter, debouncedSearch, filter, page, queryKey, selectedFeedId, sortOrder, t]);
+  }, [activeBoardId, activeFolderName, dateFilter, debouncedSearch, filter, page, queryKey, selectedFeedId, sortOrder, t]);
 
   loadEntriesRef.current = loadEntries;
 
@@ -713,7 +833,11 @@ function App() {
         await loadEntriesRef.current();
       }
       await loadFeeds();
-      if (queryKeyRef.current === requestQueryKey) setPageNotice(t("notice.bulkUpdated", { count: updatedCount }));
+      if (queryKeyRef.current === requestQueryKey) {
+        setPageNotice(t("notice.bulkUpdated", { count: updatedCount }));
+        if (change.read === true) setUndoReadIds(ids);
+        else setUndoReadIds([]);
+      }
     } catch (error) {
       if (queryKeyRef.current === requestQueryKey) {
         setPageNotice(error instanceof Error ? error.message : t("error.bulkUpdate"));
@@ -723,13 +847,17 @@ function App() {
     }
   }
 
-  async function markAllRead(scope: { feed_id?: string; folder?: string }, label: string) {
+  async function markAllRead(
+    scope: { feed_id?: string; folder?: string; older_than_days?: number; entry_ids?: string[] },
+    label: string,
+  ) {
     const requestQueryKey = queryKey;
     if (bulkBusy) return;
     setBulkBusy(true);
     setPageNotice("");
+    setUndoReadIds([]);
     try {
-      const result = await api<{ updated: number }>("/api/entries/read-all", {
+      const result = await api<{ updated: number; entry_ids?: string[] }>("/api/entries/read-all", {
         method: "POST",
         body: JSON.stringify(scope),
       });
@@ -739,6 +867,7 @@ function App() {
         await loadEntriesRef.current();
         setSelectedEntry((current) => {
           if (!current || result.updated === 0) return current;
+          if (result.entry_ids && !result.entry_ids.includes(current.id)) return current;
           const currentFeed = feedsById.get(current.feed_id);
           const inScope = scope.feed_id
             ? current.feed_id === scope.feed_id
@@ -747,13 +876,112 @@ function App() {
         });
       }
       await loadFeeds();
-      if (queryKeyRef.current === requestQueryKey) setPageNotice(t("notice.readAllDone", { count: result.updated, label }));
+      if (queryKeyRef.current === requestQueryKey) {
+        setPageNotice(t("notice.readAllDone", { count: result.updated, label }));
+        if (result.entry_ids && result.entry_ids.length > 0) setUndoReadIds(result.entry_ids);
+      }
     } catch (error) {
       if (queryKeyRef.current === requestQueryKey) {
         setPageNotice(error instanceof Error ? error.message : t("error.markAllRead"));
       }
     } finally {
       setBulkBusy(false);
+    }
+  }
+
+  async function undoLastMarkRead() {
+    if (undoReadIds.length === 0 || bulkBusy) return;
+    const ids = undoReadIds;
+    setBulkBusy(true);
+    setUndoReadIds([]);
+    try {
+      await api("/api/entries/bulk", {
+        method: "POST",
+        body: JSON.stringify({ ids, read: false }),
+      });
+      await loadEntriesRef.current();
+      await loadFeeds();
+      setPageNotice(`Restored ${ids.length} article${ids.length === 1 ? "" : "s"} to unread.`);
+    } catch (error) {
+      setPageNotice(error instanceof Error ? error.message : t("error.bulkUpdate"));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function markRelativeRead(entry: Entry, direction: "above" | "below") {
+    const idx = visibleEntries.findIndex((item) => item.id === entry.id);
+    if (idx === -1) return;
+    const slice = direction === "above" ? visibleEntries.slice(0, idx) : visibleEntries.slice(idx + 1);
+    const ids = slice.filter((item) => !item.is_read).map((item) => item.id);
+    if (ids.length === 0) return;
+    await markAllRead({ entry_ids: ids }, direction === "above" ? "above" : "below");
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        TYPOGRAPHY_STORAGE_KEY,
+        JSON.stringify({ font: readerFont, size: readerSize, width: readerWidth }),
+      );
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }, [readerFont, readerSize, readerWidth]);
+
+  async function ensureHighlightBoardId(): Promise<string> {
+    if (activeBoardId) return activeBoardId;
+    if (boards.length > 0) return boardPickerId || boards[0].id;
+    const created = await api<Board>("/api/boards", {
+      method: "POST",
+      body: JSON.stringify({ name: "Highlights" }),
+    });
+    setBoards((prev) => [...prev, created]);
+    return created.id;
+  }
+
+  async function saveEntryHighlights(entry: Entry, nextHighlights: string[]) {
+    try {
+      const targetBoardId = await ensureHighlightBoardId();
+      await api(`/api/boards/${encodeURIComponent(targetBoardId)}/entries/${encodeURIComponent(entry.id)}`, {
+        method: "POST",
+        body: JSON.stringify({ note: entry.note ?? null, highlights: nextHighlights }),
+      });
+      const update = (item: Entry) => item.id === entry.id ? { ...item, highlights: nextHighlights } : item;
+      setEntries((prev) => prev.map(update));
+      setSelectedEntry((prev) => prev ? update(prev) : null);
+      setHighlightDraft("");
+      void loadBoards();
+      setPageNotice("Highlight saved.");
+    } catch (error) {
+      setPageNotice(error instanceof Error ? error.message : "Could not save highlight.");
+    }
+  }
+
+  function handleReaderMouseUp() {
+    if (!selectedEntry) return;
+    const selection = window.getSelection()?.toString().trim() || "";
+    if (selection.length >= 3 && selection.length <= 500) {
+      setHighlightDraft(selection);
+    } else if (highlightDraft) {
+      setHighlightDraft("");
+    }
+  }
+
+  async function copyEntryMarkdown(entry: Entry) {
+    const lines = [`# ${entry.title}`];
+    if (entry.author) lines.push(`Author: ${entry.author}`);
+    if (entry.url) lines.push(`Source: ${entry.url}`);
+    if (entry.note) lines.push("", "## Notes", entry.note);
+    if (entry.highlights && entry.highlights.length > 0) {
+      lines.push("", "## Highlights");
+      for (const h of entry.highlights) lines.push(`> ${h}`);
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setPageNotice("Copied Markdown to clipboard.");
+    } catch {
+      setPageNotice("Could not copy Markdown.");
     }
   }
 
@@ -967,7 +1195,10 @@ function App() {
     }
   }, [session, loadPreferences]);
   useEffect(() => {
-    if (session?.authenticated) void loadFeeds();
+    if (session?.authenticated) {
+      void loadFeeds();
+      void loadBoards();
+    }
   }, [session, loadFeeds]);
   useEffect(() => {
     if (!session?.authenticated) return;
@@ -1518,23 +1749,31 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
     }
   };
 
-  const entryTitle = activeFeed?.title || activeFolderName ||
-    (activeView === "saved" ? t("nav.saved") : activeView === "all" ? t("nav.all") : activeView === "read" ? t("nav.read") : t("nav.unread"));
+  const entryTitle = activeFeed?.title || activeFolderName || activeBoard?.name ||
+    (activeView === "saved" ? t("nav.saved")
+      : activeView === "all" ? t("nav.all")
+      : activeView === "read" ? t("nav.read")
+      : activeView === "recently_read" ? "Recently Read"
+      : t("nav.unread"));
   const selectedTextMode = selectedEntry?.full_text_html
     ? fullTextViewById[selectedEntry.id] || "full"
     : "source";
   const sourceHtml = selectedEntry?.content_html || selectedEntry?.summary;
   const fullTextHtml = selectedEntry?.full_text_html;
   const readerHtml = useMemo(
-    () => safeReaderHtml(
-      selectedEntry
-        ? selectedTextMode === "full" ? fullTextHtml || sourceHtml : sourceHtml
-        : undefined,
-      selectedEntry?.url,
-      externalImagesAllowed,
+    () => applyHighlightsToHtml(
+      safeReaderHtml(
+        selectedEntry
+          ? selectedTextMode === "full" ? fullTextHtml || sourceHtml : sourceHtml
+          : undefined,
+        selectedEntry?.url,
+        externalImagesAllowed,
+      ),
+      selectedEntry?.highlights,
     ),
     [externalImagesAllowed, fullTextHtml, selectedEntry, selectedTextMode, sourceHtml],
   );
+  const typographyClass = `font-${readerFont} size-${readerSize} width-${readerWidth}`;
   const selectedEntryFeed = selectedEntry
     ? feedsById.get(selectedEntry.feed_id)
     : undefined;
@@ -1718,9 +1957,37 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
           <div className="nav-section">
             <p className="nav-label">{t("nav.reading")}</p>
             <NavButton icon={<Inbox size={17} />} label={t("nav.unread")} count={unreadTotal} active={activeView === "unread"} onClick={() => chooseView("unread")} />
+            <NavButton icon={<Clock size={17} />} label="Recently Read" active={activeView === "recently_read"} onClick={() => chooseView("recently_read")} />
             <NavButton icon={<Check size={17} />} label={t("nav.read")} active={activeView === "read"} onClick={() => chooseView("read")} />
             <NavButton icon={<Newspaper size={17} />} label={t("nav.all")} active={activeView === "all"} onClick={() => chooseView("all")} />
             <NavButton icon={<Bookmark size={17} />} label={t("nav.saved")} active={activeView === "saved"} onClick={() => chooseView("saved")} />
+          </div>
+          <div className="nav-section">
+            <div className="nav-section-heading">
+              <p className="nav-label">Boards</p>
+              <button
+                className="icon-button small-icon"
+                aria-label="Manage boards and rules"
+                onClick={() => {
+                  setRulesOpen(true);
+                  void loadBoards();
+                }}
+              >
+                <Plus size={16} />
+              </button>
+            </div>
+            {boards.length === 0 ? (
+              <p className="sidebar-empty">No boards yet.</p>
+            ) : boards.map((board) => (
+              <NavButton
+                key={board.id}
+                icon={<Layers size={16} />}
+                label={board.name}
+                count={board.entry_count}
+                active={activeView === "board:" + board.id}
+                onClick={() => chooseView("board:" + board.id)}
+              />
+            ))}
           </div>
           <div className="nav-section source-section">
             <div className="nav-section-heading">
@@ -1947,6 +2214,12 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                   <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} onClick={() => void markAllRead({ feed_id: activeFeed.id }, `“${activeFeed.title}”`)}>
                     <Check size={14} /> {t("feed.markRead")}
                   </button>
+                  <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} title="Mark articles older than 1 day as read" onClick={() => void markAllRead({ feed_id: activeFeed.id, older_than_days: 1 }, `“${activeFeed.title}” (>1d)`)}>
+                    &gt; 1d
+                  </button>
+                  <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} title="Mark articles older than 7 days as read" onClick={() => void markAllRead({ feed_id: activeFeed.id, older_than_days: 7 }, `“${activeFeed.title}” (>7d)`)}>
+                    &gt; 7d
+                  </button>
                   <button className="button button-quiet feed-refresh" type="button" disabled={refreshingFeed === activeFeed.id} onClick={() => void refreshFeed(activeFeed)}>
                     <RefreshCw className={refreshingFeed === activeFeed.id ? "spin" : ""} size={14} />
                     {refreshingFeed === activeFeed.id ? t("feed.refreshing") : t("feed.refresh")}
@@ -1968,6 +2241,12 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                 <div className="feed-health-actions">
                   <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} onClick={() => void markAllRead({ folder: activeFolderName }, `“${activeFolderName}”`)}>
                     <Check size={14} /> {t("feed.markRead")}
+                  </button>
+                  <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} title="Mark articles older than 1 day as read" onClick={() => void markAllRead({ folder: activeFolderName, older_than_days: 1 }, `“${activeFolderName}” (>1d)`)}>
+                    &gt; 1d
+                  </button>
+                  <button className="button button-quiet feed-refresh" type="button" disabled={bulkBusy} title="Mark articles older than 7 days as read" onClick={() => void markAllRead({ folder: activeFolderName, older_than_days: 7 }, `“${activeFolderName}” (>7d)`)}>
+                    &gt; 7d
                   </button>
                   <button className="button button-quiet feed-refresh" type="button" disabled={refreshingFolder === activeFolderName || activeFolderFeeds.length === 0} onClick={() => void refreshFolder(activeFolderName)}>
                     <RefreshCw className={refreshingFolder === activeFolderName ? "spin" : ""} size={14} />
@@ -2034,7 +2313,37 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                 {bulkBusy && <LoaderCircle className="spin" size={15} aria-label={t("list.bulkUpdating")} />}
               </div>
             )}
-            {pageNotice && <div className="inline-notice" role="status">{pageNotice}</div>}
+            {activeBoard && (
+              <div className="feed-health">
+                <div className="feed-health-copy">
+                  <span>{activeBoard.entry_count} saved {activeBoard.entry_count === 1 ? "article" : "articles"} in board</span>
+                </div>
+                <div className="feed-health-actions">
+                  <button
+                    className="button button-quiet feed-unsubscribe"
+                    type="button"
+                    onClick={async () => {
+                      await api(`/api/boards/${encodeURIComponent(activeBoard.id)}`, { method: "DELETE" });
+                      setBoards((prev) => prev.filter((b) => b.id !== activeBoard.id));
+                      chooseView("unread");
+                      setPageNotice(`Deleted board “${activeBoard.name}”.`);
+                    }}
+                  >
+                    <Trash2 size={14} /> Delete board
+                  </button>
+                </div>
+              </div>
+            )}
+            {pageNotice && (
+              <div className="inline-notice" role="status">
+                <span>{pageNotice}</span>
+                {undoReadIds.length > 0 && (
+                  <button className="text-button" type="button" disabled={bulkBusy} onClick={() => void undoLastMarkRead()}>
+                    Undo
+                  </button>
+                )}
+              </div>
+            )}
             <div className={`entry-list layout-${activeLayoutMode} density-${activeLayoutDensity}`} aria-busy={busy}>
               {activeLayoutMode === "compact" && selectedEntry && !filteredEntries.some((item) => item.id === selectedEntry.id) && (
                 renderInlineArticle(selectedEntry)
@@ -2171,7 +2480,7 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
 
           <section className="article-panel" aria-label={t("reader.sectionAria")}>
             {selectedEntry ? (
-              <article className="article-reader">
+              <article className={`article-reader ${typographyClass}`}>
                 <div className="reader-toolbar">
                   <button className="icon-button reader-back" aria-label={t("reader.back")} onClick={() => setSelectedEntry(null)}><ArrowLeft size={18} /></button>
                   <div className="reader-actions">
@@ -2202,6 +2511,33 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                       <span>{selectedEntry.is_saved ? t("reader.saved") : t("reader.save")}</span>
                     </button>
                     <button className="reader-action" aria-label={selectedEntry.is_read ? t("reader.markUnread") : t("reader.markRead")} title={selectedEntry.is_read ? t("reader.markUnread") : t("reader.markRead")} onClick={() => void toggleEntry(selectedEntry, "read")}><Check size={16} /><span>{selectedEntry.is_read ? t("reader.markUnread") : t("reader.markRead")}</span></button>
+                    <button className="reader-action" type="button" title="Mark articles above as read" disabled={bulkBusy} onClick={() => void markRelativeRead(selectedEntry, "above")}>
+                      <span>Above</span>
+                    </button>
+                    <button className="reader-action" type="button" title="Mark articles below as read" disabled={bulkBusy} onClick={() => void markRelativeRead(selectedEntry, "below")}>
+                      <span>Below</span>
+                    </button>
+                    <button className="reader-action" type="button" title="Copy Markdown" onClick={() => void copyEntryMarkdown(selectedEntry)}>
+                      <Copy size={15} /><span>MD</span>
+                    </button>
+                    <button className={"reader-action" + (typographyOpen ? " active" : "")} type="button" title="Reader typography" aria-pressed={typographyOpen} onClick={() => setTypographyOpen((open) => !open)}>
+                      <Type size={15} /><span>Aa</span>
+                    </button>
+                    {activeBoardId && (
+                      <button
+                        className="reader-action"
+                        type="button"
+                        title="Remove from board"
+                        onClick={async () => {
+                          await api(`/api/boards/${encodeURIComponent(activeBoardId)}/entries/${encodeURIComponent(selectedEntry.id)}`, { method: "DELETE" });
+                          setSelectedEntry(null);
+                          await loadEntriesRef.current();
+                          void loadBoards();
+                        }}
+                      >
+                        <Trash2 size={15} /><span>Remove</span>
+                      </button>
+                    )}
                     {safeHttpUrl(selectedEntry.url) && !selectedEntry.full_text_html && (
                       <button
                         className="reader-action"
@@ -2236,9 +2572,77 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                   </div>
                   <div className="privacy-note"><ShieldCheck size={15} /><span>{!preferencesLoaded ? t("reader.privacyLoading") : externalImagesEnabled ? t("reader.privacyProxied") : t("reader.privacyDisabled")}</span></div>
                   {fullTextError?.entryId === selectedEntry.id && <p className="field-error reader-error" role="alert">{fullTextError.message}</p>}
+                  {typographyOpen && (
+                    <div className="typography-popover" role="group" aria-label="Reader typography">
+                      <div className="typography-row">
+                        <span>Font</span>
+                        {(["sans", "serif", "mono"] as ReaderFont[]).map((font) => (
+                          <button key={font} type="button" className={readerFont === font ? "is-active" : ""} onClick={() => setReaderFont(font)}>
+                            {font}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="typography-row">
+                        <span>Size</span>
+                        {(["sm", "md", "lg"] as ReaderSize[]).map((size) => (
+                          <button key={size} type="button" className={readerSize === size ? "is-active" : ""} onClick={() => setReaderSize(size)}>
+                            {size}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="typography-row">
+                        <span>Width</span>
+                        {(["narrow", "normal", "wide"] as ReaderWidth[]).map((width) => (
+                          <button key={width} type="button" className={readerWidth === width ? "is-active" : ""} onClick={() => setReaderWidth(width)}>
+                            {width}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {highlightDraft && (
+                    <div className="highlight-bar">
+                      <span>“{highlightDraft.slice(0, 80)}{highlightDraft.length > 80 ? "…" : ""}”</span>
+                      <button
+                        className="button button-primary"
+                        type="button"
+                        onClick={() => {
+                          const existing = selectedEntry.highlights ?? [];
+                          if (!existing.includes(highlightDraft)) {
+                            void saveEntryHighlights(selectedEntry, [...existing, highlightDraft]);
+                          } else {
+                            setHighlightDraft("");
+                          }
+                        }}
+                      >
+                        <Highlighter size={14} /> Highlight
+                      </button>
+                    </div>
+                  )}
+                  {(selectedEntry.note || (selectedEntry.highlights && selectedEntry.highlights.length > 0)) && (
+                    <div className="reader-annotations">
+                      {selectedEntry.note && <p className="reader-note"><strong>Note:</strong> {selectedEntry.note}</p>}
+                      {selectedEntry.highlights?.map((item, idx) => (
+                        <div key={idx} className="reader-highlight-chip">
+                          <mark>{item}</mark>
+                          <button
+                            type="button"
+                            className="icon-button small-icon"
+                            aria-label="Remove highlight"
+                            onClick={() => {
+                              const next = (selectedEntry.highlights ?? []).filter((_, i) => i !== idx);
+                              void saveEntryHighlights(selectedEntry, next);
+                            }}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <EntryMediaPlayer entry={selectedEntry} />
                   {readerHtml ? (
-                    <div className="reader-content" dangerouslySetInnerHTML={{ __html: readerHtml }} />
+                    <div className="reader-content" onMouseUp={handleReaderMouseUp} dangerouslySetInnerHTML={{ __html: readerHtml }} />
                   ) : (
                     <div className="content-unavailable">
                       <BookOpen size={19} /><p>{t("reader.noBody")}</p>

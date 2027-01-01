@@ -71,6 +71,13 @@ export type Board = {
   entry_count: number;
 };
 
+export type BoardEntry = {
+  entry: Entry;
+  note?: string | null;
+  highlights: string[];
+  added_at: number;
+};
+
 export type FilterRule = {
   id: string;
   scope_type: "global" | "folder" | "feed";

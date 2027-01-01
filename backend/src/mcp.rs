@@ -7,7 +7,7 @@ use std::{
 
 use crate::db::{
     self, DbPool, db_execute, db_fetch_all, db_fetch_all_scalar, db_fetch_optional,
-    db_fetch_optional_scalar,
+    db_fetch_optional_scalar, db_fetch_scalar,
 };
 use crate::search::build_fts_query;
 use ammonia::clean;
@@ -125,6 +125,75 @@ struct ArticleDetail {
 struct DeleteFeedInput {
     #[schemars(description = "Feed ID returned by list_feeds.")]
     feed_id: String,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct BoardSummary {
+    id: String,
+    name: String,
+    created_at: i64,
+    entry_count: i64,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct BoardEntryMeta {
+    entry_id: String,
+    title: String,
+    feed_title: String,
+    url: Option<String>,
+    note: Option<String>,
+    highlights_json: Option<String>,
+    added_at: i64,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct FilterRuleSummary {
+    id: String,
+    scope_type: String,
+    scope_value: Option<String>,
+    match_field: String,
+    pattern: String,
+    action: String,
+    target_board_id: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListBoardEntriesInput {
+    #[schemars(description = "Board ID returned by list_boards.")]
+    board_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SaveToBoardInput {
+    #[schemars(description = "Board ID returned by list_boards.")]
+    board_id: String,
+    #[schemars(description = "Article entry ID returned by list_articles.")]
+    entry_id: String,
+    #[schemars(description = "Optional note for this board entry.")]
+    note: Option<String>,
+    #[schemars(description = "Optional list of highlighted text snippets.")]
+    highlights: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CreateFilterRuleInput {
+    #[schemars(description = "Scope: global, folder, or feed. Defaults to global.")]
+    scope_type: Option<String>,
+    #[schemars(description = "Folder name or feed ID when scope_type is folder or feed.")]
+    scope_value: Option<String>,
+    #[schemars(description = "Field to match: title, author, domain, or any. Defaults to title.")]
+    match_field: Option<String>,
+    #[schemars(description = "Text pattern to match (case-insensitive substring).")]
+    pattern: String,
+    #[schemars(description = "Action: mute or priority. Defaults to mute.")]
+    action: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DeleteFilterRuleInput {
+    #[schemars(description = "Filter rule ID returned by list_filter_rules.")]
+    rule_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -253,6 +322,58 @@ impl FeedloomMcp {
     ) -> Result<String, McpError> {
         let user_id = self.resolve_request_user_id(&ctx)?;
         self.delete_feed_for_user(user_id, input).await
+    }
+
+    #[tool(description = "List this account's curated boards and their article counts.")]
+    async fn list_boards(&self, ctx: RequestContext<RoleServer>) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.list_boards_for_user(user_id).await
+    }
+
+    #[tool(description = "List articles saved to one of this account's boards, including notes and highlights.")]
+    async fn list_board_entries(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<ListBoardEntriesInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.list_board_entries_for_user(user_id, input).await
+    }
+
+    #[tool(description = "Save an article to one of this account's boards with optional note and highlights.")]
+    async fn save_to_board(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<SaveToBoardInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.save_to_board_for_user(user_id, input).await
+    }
+
+    #[tool(description = "List this account's mute and priority filter rules.")]
+    async fn list_filter_rules(&self, ctx: RequestContext<RoleServer>) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.list_filter_rules_for_user(user_id).await
+    }
+
+    #[tool(description = "Create a mute or priority filter rule for this account.")]
+    async fn create_filter_rule(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<CreateFilterRuleInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.create_filter_rule_for_user(user_id, input).await
+    }
+
+    #[tool(description = "Delete one of this account's filter rules by ID.")]
+    async fn delete_filter_rule(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(input): Parameters<DeleteFilterRuleInput>,
+    ) -> Result<String, McpError> {
+        let user_id = self.resolve_request_user_id(&ctx)?;
+        self.delete_filter_rule_for_user(user_id, input).await
     }
 }
 
@@ -639,6 +760,227 @@ impl FeedloomMcp {
         to_json(&serde_json::json!({
             "deleted": true,
             "feed_id": input.feed_id,
+        }))
+    }
+
+    async fn list_boards_for_user(&self, user_id: i64) -> Result<String, McpError> {
+        let boards = db_fetch_all!(
+            &self.pool,
+            BoardSummary,
+            "SELECT b.id, b.name, b.created_at, COUNT(be.entry_id) AS entry_count \
+             FROM boards b LEFT JOIN board_entries be ON be.board_id = b.id AND be.user_id = b.user_id \
+             WHERE b.user_id = $1 GROUP BY b.id, b.name, b.created_at ORDER BY b.created_at DESC",
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        to_json(&boards)
+    }
+
+    async fn list_board_entries_for_user(
+        &self,
+        user_id: i64,
+        input: ListBoardEntriesInput,
+    ) -> Result<String, McpError> {
+        let exists: bool = db_fetch_scalar!(
+            &self.pool,
+            _,
+            "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+            &input.board_id,
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        if !exists {
+            return Err(McpError::invalid_params("Board not found.", None));
+        }
+        let rows = db_fetch_all!(
+            &self.pool,
+            BoardEntryMeta,
+            "SELECT be.entry_id, e.title, f.title AS feed_title, e.url, be.note, be.highlights_json, be.added_at \
+             FROM board_entries be \
+             JOIN entries e ON e.id = be.entry_id \
+             JOIN feeds f ON f.id = e.feed_id \
+             WHERE be.board_id = $1 AND be.user_id = $2 \
+             ORDER BY be.added_at DESC",
+            &input.board_id,
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        let items: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|row| {
+                let highlights: Vec<String> = row
+                    .highlights_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "entry_id": row.entry_id,
+                    "title": row.title,
+                    "feed_title": row.feed_title,
+                    "url": row.url,
+                    "note": row.note,
+                    "highlights": highlights,
+                    "added_at": row.added_at,
+                })
+            })
+            .collect();
+        to_json(&items)
+    }
+
+    async fn save_to_board_for_user(
+        &self,
+        user_id: i64,
+        input: SaveToBoardInput,
+    ) -> Result<String, McpError> {
+        let exists: bool = db_fetch_scalar!(
+            &self.pool,
+            _,
+            "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+            &input.board_id,
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        if !exists {
+            return Err(McpError::invalid_params("Board not found.", None));
+        }
+        let highlights_json = input
+            .highlights
+            .as_ref()
+            .and_then(|h| serde_json::to_string(h).ok());
+        let note = input
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let ts = now();
+        db_execute!(
+            &self.pool,
+            "INSERT INTO board_entries (board_id, user_id, entry_id, note, highlights_json, added_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (board_id, entry_id) DO UPDATE SET note = excluded.note, highlights_json = excluded.highlights_json, added_at = excluded.added_at",
+            &input.board_id,
+            user_id,
+            &input.entry_id,
+            note,
+            highlights_json,
+            ts,
+        )
+        .map_err(|_| database_error())?;
+        db_execute!(
+            &self.pool,
+            "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
+             VALUES ($1, $2, FALSE, TRUE, $3) \
+             ON CONFLICT (user_id, entry_id) DO UPDATE SET is_saved = TRUE, updated_at = excluded.updated_at",
+            user_id,
+            &input.entry_id,
+            ts,
+        )
+        .map_err(|_| database_error())?;
+        to_json(&serde_json::json!({
+            "saved": true,
+            "board_id": input.board_id,
+            "entry_id": input.entry_id,
+        }))
+    }
+
+    async fn list_filter_rules_for_user(&self, user_id: i64) -> Result<String, McpError> {
+        let rules = db_fetch_all!(
+            &self.pool,
+            FilterRuleSummary,
+            "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
+             FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        to_json(&rules)
+    }
+
+    async fn create_filter_rule_for_user(
+        &self,
+        user_id: i64,
+        input: CreateFilterRuleInput,
+    ) -> Result<String, McpError> {
+        let scope_type = input.scope_type.as_deref().unwrap_or("global");
+        if !matches!(scope_type, "global" | "folder" | "feed") {
+            return Err(McpError::invalid_params(
+                "scope_type must be global, folder, or feed.",
+                None,
+            ));
+        }
+        let match_field = input.match_field.as_deref().unwrap_or("title");
+        if !matches!(match_field, "title" | "author" | "domain" | "any") {
+            return Err(McpError::invalid_params(
+                "match_field must be title, author, domain, or any.",
+                None,
+            ));
+        }
+        let action = input.action.as_deref().unwrap_or("mute");
+        if !matches!(action, "mute" | "priority") {
+            return Err(McpError::invalid_params(
+                "action must be mute or priority.",
+                None,
+            ));
+        }
+        let pattern = input.pattern.trim();
+        if pattern.is_empty() || pattern.len() > 200 {
+            return Err(McpError::invalid_params(
+                "pattern must be between 1 and 200 characters.",
+                None,
+            ));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let created_at = now();
+        let scope_value = input
+            .scope_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        db_execute!(
+            &self.pool,
+            "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8)",
+            &id,
+            user_id,
+            scope_type,
+            &scope_value,
+            match_field,
+            pattern,
+            action,
+            created_at,
+        )
+        .map_err(|_| database_error())?;
+        to_json(&FilterRuleSummary {
+            id,
+            scope_type: scope_type.to_owned(),
+            scope_value,
+            match_field: match_field.to_owned(),
+            pattern: pattern.to_owned(),
+            action: action.to_owned(),
+            target_board_id: None,
+            created_at,
+        })
+    }
+
+    async fn delete_filter_rule_for_user(
+        &self,
+        user_id: i64,
+        input: DeleteFilterRuleInput,
+    ) -> Result<String, McpError> {
+        let deleted = db_execute!(
+            &self.pool,
+            "DELETE FROM filter_rules WHERE id = $1 AND user_id = $2",
+            &input.rule_id,
+            user_id,
+        )
+        .map_err(|_| database_error())?;
+        if deleted == 0 {
+            return Err(McpError::invalid_params("Filter rule not found.", None));
+        }
+        to_json(&serde_json::json!({
+            "deleted": true,
+            "rule_id": input.rule_id,
         }))
     }
 }
@@ -1128,5 +1470,113 @@ mod tests {
             .expect("list another account saved articles");
         let other_saved: serde_json::Value = serde_json::from_str(&other_saved).unwrap();
         assert!(other_saved.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn boards_and_filter_rules_mcp_tools_crud() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("create sqlite memory pool");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        let user_id = sqlx::query(
+            "INSERT INTO users (issuer, subject, created_at) VALUES ('https://issuer.test', 'mcp-boards', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query("INSERT INTO feeds (id, url, title) VALUES ('f-b', 'https://b.test/rss', 'Board Feed')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES ('s-b', ?, 'f-b', 'Tech', 1)")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO entries (id, feed_id, guid, url, title, created_at) VALUES ('e-b', 'f-b', 'g-b', 'https://b.test/1', 'Board Article', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO boards (id, user_id, name, created_at) VALUES ('board-1', ?, 'Research', 1)")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let server = FeedloomMcp::new_stdio(DbPool::Sqlite(pool), user_id);
+
+        let save_res = server
+            .save_to_board_for_user(
+                user_id,
+                SaveToBoardInput {
+                    board_id: "board-1".to_owned(),
+                    entry_id: "e-b".to_owned(),
+                    note: Some("Key insight".to_owned()),
+                    highlights: Some(vec!["highlighted passage".to_owned()]),
+                },
+            )
+            .await
+            .expect("save to board");
+        let save_json: serde_json::Value = serde_json::from_str(&save_res).unwrap();
+        assert_eq!(save_json["saved"], true);
+
+        let boards_json: serde_json::Value =
+            serde_json::from_str(&server.list_boards_for_user(user_id).await.unwrap()).unwrap();
+        assert_eq!(boards_json.as_array().unwrap().len(), 1);
+        assert_eq!(boards_json[0]["entry_count"], 1);
+
+        let entries_json: serde_json::Value = serde_json::from_str(
+            &server
+                .list_board_entries_for_user(
+                    user_id,
+                    ListBoardEntriesInput {
+                        board_id: "board-1".to_owned(),
+                    },
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entries_json.as_array().unwrap().len(), 1);
+        assert_eq!(entries_json[0]["note"], "Key insight");
+        assert_eq!(entries_json[0]["highlights"], serde_json::json!(["highlighted passage"]));
+
+        let created_rule: serde_json::Value = serde_json::from_str(
+            &server
+                .create_filter_rule_for_user(
+                    user_id,
+                    CreateFilterRuleInput {
+                        scope_type: Some("global".to_owned()),
+                        scope_value: None,
+                        match_field: Some("title".to_owned()),
+                        pattern: "sponsored".to_owned(),
+                        action: Some("mute".to_owned()),
+                    },
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let rule_id = created_rule["id"].as_str().unwrap().to_owned();
+
+        let rules_json: serde_json::Value =
+            serde_json::from_str(&server.list_filter_rules_for_user(user_id).await.unwrap())
+                .unwrap();
+        assert_eq!(rules_json.as_array().unwrap().len(), 1);
+
+        let del_json: serde_json::Value = serde_json::from_str(
+            &server
+                .delete_filter_rule_for_user(user_id, DeleteFilterRuleInput { rule_id })
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_json["deleted"], true);
     }
 }

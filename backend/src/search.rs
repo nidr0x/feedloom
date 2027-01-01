@@ -42,6 +42,7 @@ pub(crate) fn append_article_order(
             " ORDER BY CASE WHEN julianday(a.published_at) IS NULL THEN 1 ELSE 0 END, \
              julianday(a.published_at) ASC, a.sort_at ASC, a.id ASC",
         ),
+        "recent_read" => query.push(" ORDER BY a.read_at DESC, a.sort_at DESC, a.id ASC"),
         _ => return Err(()),
     };
     Ok(())
@@ -82,6 +83,7 @@ pub(crate) fn append_pg_article_order(
             " ORDER BY CASE WHEN feedloom_parse_timestamptz(a.published_at) IS NULL THEN 1 ELSE 0 END, \
              feedloom_parse_timestamptz(a.published_at) ASC, a.sort_at ASC, a.id ASC",
         ),
+        "recent_read" => query.push(" ORDER BY a.read_at DESC, a.sort_at DESC, a.id ASC"),
         _ => return Err(()),
     };
     Ok(())

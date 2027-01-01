@@ -2982,7 +2982,7 @@ async fn remote_mcp_streamable_http_authenticates_scopes_and_executes_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tool_names.len(), 7);
+    assert_eq!(tool_names.len(), 13);
     for expected in [
         "list_feeds",
         "list_articles",
@@ -2991,6 +2991,12 @@ async fn remote_mcp_streamable_http_authenticates_scopes_and_executes_tools() {
         "set_article_saved",
         "update_feed",
         "delete_feed",
+        "list_boards",
+        "list_board_entries",
+        "save_to_board",
+        "list_filter_rules",
+        "create_filter_rule",
+        "delete_filter_rule",
     ] {
         assert!(tool_names.contains(&expected));
     }
@@ -3206,4 +3212,149 @@ async fn remote_mcp_respects_enabled_flag_and_host_origin_checks() {
         .await
         .expect("return 404 when remote MCP is disabled");
     assert_eq!(disabled_res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mark_all_read_supports_older_than_days_entry_ids_and_undo_and_recently_read() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "user-granular").await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+
+    let now_ts = now();
+    let old_iso = chrono::DateTime::from_timestamp(now_ts - 10 * 86_400, 0)
+        .unwrap()
+        .to_rfc3339();
+    let mid_iso = chrono::DateTime::from_timestamp(now_ts - 2 * 86_400, 0)
+        .unwrap()
+        .to_rfc3339();
+    let fresh_iso = chrono::DateTime::from_timestamp(now_ts - 3600, 0)
+        .unwrap()
+        .to_rfc3339();
+
+    sqlx::query("INSERT INTO feeds (id, url, title) VALUES ('f-gran', 'https://gran.test/rss', 'Gran Feed')")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES ('s-gran', ?, 'f-gran', 'Tech', 1)")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    for (id, title, pub_at) in [
+        ("e-old", "Old Entry", &old_iso),
+        ("e-mid", "Mid Entry", &mid_iso),
+        ("e-fresh", "Fresh Entry", &fresh_iso),
+    ] {
+        sqlx::query(
+            "INSERT INTO entries (id, feed_id, guid, url, title, published_at, created_at) VALUES (?, 'f-gran', ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(format!("https://gran.test/{id}"))
+        .bind(title)
+        .bind(pub_at)
+        .bind(now_ts)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    // 1. Mark older than 5 days -> should only mark e-old and return its id
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/entries/read-all")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "feed_id": "f-gran", "older_than_days": 5 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = response_json(res).await;
+    assert_eq!(body["updated"], 1);
+    assert_eq!(body["entry_ids"], serde_json::json!(["e-old"]));
+
+    // 2. Undo via /api/entries/bulk
+    let undo_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/entries/bulk")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "ids": ["e-old"], "read": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undo_res.status(), StatusCode::NO_CONTENT);
+
+    // 3. Mark specific entry_ids -> e-old and e-mid
+    let ids_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/entries/read-all")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "entry_ids": ["e-old", "e-mid"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids_res.status(), StatusCode::OK);
+    let ids_body: serde_json::Value = response_json(ids_res).await;
+    assert_eq!(ids_body["updated"], 2);
+
+    // Make e-old read timestamp newer than e-mid to verify recently_read ordering
+    sqlx::query("UPDATE entry_states SET updated_at = ? WHERE user_id = ? AND entry_id = 'e-old'")
+        .bind(now_ts + 100)
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE entry_states SET updated_at = ? WHERE user_id = ? AND entry_id = 'e-mid'")
+        .bind(now_ts + 10)
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // 4. GET /api/entries?state=recently_read should return e-old before e-mid
+    let recent_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/entries?state=recently_read")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recent_res.status(), StatusCode::OK);
+    let recent: Vec<serde_json::Value> = response_json(recent_res).await;
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["id"], "e-old");
+    assert_eq!(recent[1]["id"], "e-mid");
 }
