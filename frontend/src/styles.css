@@ -2368,3 +2368,122 @@ kbd {
   color: inherit;
   font-size: 12px;
 }
+
+.reader-highlight {
+  background: color-mix(in srgb, #facc15 40%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.highlight-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+  font-size: 13px;
+}
+
+.highlight-bar span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-annotations {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.reader-note {
+  margin: 0;
+}
+
+.reader-highlight-chip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reader-highlight-chip mark {
+  background: color-mix(in srgb, #facc15 28%, transparent);
+  color: inherit;
+  border-radius: 4px;
+  padding: 2px 6px;
+  flex: 1;
+}
+
+.typography-popover {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.typography-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.typography-row button {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-transform: capitalize;
+}
+
+.typography-row button.is-active {
+  background: var(--accent, #2bb24c);
+  border-color: var(--accent, #2bb24c);
+  color: #fff;
+}
+
+.article-reader.font-serif .reader-content {
+  font-family: Georgia, Cambria, "Times New Roman", Times, serif;
+}
+
+.article-reader.font-mono .reader-content {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.article-reader.size-sm .reader-content {
+  font-size: 14px;
+}
+
+.article-reader.size-md .reader-content {
+  font-size: 16px;
+}
+
+.article-reader.size-lg .reader-content {
+  font-size: 18px;
+}
+
+.article-reader.width-narrow .article-scroll {
+  max-width: 600px;
+  margin-inline: auto;
+}
+
+.article-reader.width-wide .article-scroll {
+  max-width: 980px;
+  margin-inline: auto;
+}

@@ -2401,7 +2401,13 @@ async fn list_entries(
         limit,
     } = query;
     let state_filter = entry_state.as_deref().unwrap_or("unread");
-    let sort_order = sort.as_deref().unwrap_or("newest");
+    let sort_order = sort
+        .as_deref()
+        .unwrap_or(if state_filter == "recently_read" {
+            "recent_read"
+        } else {
+            "newest"
+        });
     let search_q = q
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
@@ -2422,13 +2428,13 @@ async fn list_entries(
                 "WITH article_rows AS ( \
                  SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
                  e.content_html, ax.content_html AS full_text_html, e.media_url, e.media_type, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
-                 COALESCE(es.is_saved, FALSE) AS is_saved, s.user_id, e.rowid AS live_rowid, e.created_at AS sort_at \
+                 COALESCE(es.is_saved, FALSE) AS is_saved, COALESCE(es.updated_at, 0) AS read_at, s.user_id, e.rowid AS live_rowid, e.created_at AS sort_at \
                  FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
                  LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
                  LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
                  UNION ALL \
                  SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
-                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, NULL AS live_rowid, sa.saved_at AS sort_at \
+                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.saved_at AS read_at, sa.user_id, NULL AS live_rowid, sa.saved_at AS sort_at \
                  FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
                  JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
                  ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.content_html, a.full_text_html, \
@@ -2484,8 +2490,12 @@ async fn list_entries(
                     .push_bind(after)
                     .push(")");
             }
-            search::append_article_order(&mut builder, sort_order)
-                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Sort must be newest or oldest."))?;
+            search::append_article_order(&mut builder, sort_order).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Sort must be newest, oldest or recent_read.",
+                )
+            })?;
             builder
                 .push(" LIMIT ")
                 .push_bind(limit)
@@ -2502,13 +2512,13 @@ async fn list_entries(
                 "WITH article_rows AS ( \
                  SELECT e.id, e.feed_id, f.title AS feed_title, s.folder, e.title, e.url, e.author, e.summary, \
                  e.content_html, ax.content_html AS full_text_html, e.media_url, e.media_type, e.published_at, COALESCE(es.is_read, FALSE) AS is_read, \
-                 COALESCE(es.is_saved, FALSE) AS is_saved, s.user_id, e.created_at AS sort_at \
+                 COALESCE(es.is_saved, FALSE) AS is_saved, COALESCE(es.updated_at, 0) AS read_at, s.user_id, e.created_at AS sort_at \
                  FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id JOIN feeds f ON f.id = e.feed_id \
                  LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
                  LEFT JOIN article_extractions ax ON ax.entry_id = e.id \
                  UNION ALL \
                  SELECT sa.entry_id AS id, sa.feed_id, sa.feed_title, sa.folder, sa.title, sa.url, sa.author, sa.summary, \
-                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.user_id, sa.saved_at AS sort_at \
+                 sa.content_html, sa.full_text_html, sa.media_url, sa.media_type, sa.published_at, sa.is_read, TRUE AS is_saved, sa.saved_at AS read_at, sa.user_id, sa.saved_at AS sort_at \
                  FROM saved_articles sa WHERE NOT EXISTS (SELECT 1 FROM entries e JOIN feeds f ON f.id = e.feed_id \
                  JOIN subscriptions s ON s.feed_id = f.id AND s.user_id = sa.user_id WHERE f.url = sa.feed_url AND e.guid = sa.guid) \
                  ) SELECT a.id, a.feed_id, a.feed_title, a.title, a.url, a.author, a.summary, a.content_html, a.full_text_html, \
@@ -2559,8 +2569,12 @@ async fn list_entries(
                     .push_bind(after)
                     .push(")");
             }
-            search::append_pg_article_order(&mut builder, sort_order)
-                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Sort must be newest or oldest."))?;
+            search::append_pg_article_order(&mut builder, sort_order).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Sort must be newest, oldest or recent_read.",
+                )
+            })?;
             builder
                 .push(" LIMIT ")
                 .push_bind(limit)
@@ -2705,10 +2719,10 @@ async fn update_entries_bulk(
     let mut ids = input.ids;
     ids.sort();
     ids.dedup();
-    if ids.is_empty() || ids.len() > 100 {
+    if ids.is_empty() || ids.len() > 500 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Select between 1 and 100 articles.",
+            "Select between 1 and 500 articles.",
         ));
     }
 
@@ -2744,10 +2758,85 @@ async fn mark_all_read(
             "Choose a feed or a folder.",
         ));
     }
+    let cutoff = match input.older_than_days {
+        Some(days) => {
+            if !(1..=3650).contains(&days) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "older_than_days must be between 1 and 3650.",
+                ));
+            }
+            let epoch = now() - days * 86_400;
+            let iso = chrono::DateTime::from_timestamp(epoch, 0)
+                .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid older_than_days."))?
+                .to_rfc3339();
+            Some((epoch, iso))
+        }
+        None => None,
+    };
+    let entry_ids: Option<Vec<String>> = match input.entry_ids {
+        Some(raw) => {
+            let mut ids: Vec<String> = raw
+                .into_iter()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            if ids.is_empty() || ids.len() > 500 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "entry_ids must contain between 1 and 500 IDs.",
+                ));
+            }
+            Some(ids)
+        }
+        None => None,
+    };
 
     let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
-    let updated = match &mut tx {
+    let (updated, marked_ids) = match &mut tx {
         DbTx::Sqlite(tx_inner) => {
+            let mut ids_query = QueryBuilder::<Sqlite>::new(
+                "SELECT e.id FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id \
+                 LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                 WHERE s.user_id = ",
+            );
+            ids_query.push_bind(user.id);
+            if let Some(feed_id) = input.feed_id.as_deref() {
+                ids_query.push(" AND s.feed_id = ").push_bind(feed_id);
+            }
+            if let Some(folder) = input.folder.as_deref() {
+                ids_query
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
+            }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                ids_query
+                    .push(" AND ((e.published_at IS NOT NULL AND datetime(e.published_at) <= datetime(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (e.published_at IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                ids_query.push(" AND e.id IN (");
+                let mut sep = ids_query.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
+            }
+            ids_query.push(" AND COALESCE(es.is_read, FALSE) = FALSE LIMIT 500");
+            let marked_ids: Vec<String> = ids_query
+                .build_query_scalar()
+                .fetch_all(&mut **tx_inner)
+                .await
+                .map_err(|_| ApiError::internal())?;
+
             let mut query = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) SELECT ",
             );
@@ -2771,6 +2860,22 @@ async fn mark_all_read(
                     .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
                     .push_bind(folder)
                     .push("))");
+            }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                query
+                    .push(" AND ((e.published_at IS NOT NULL AND datetime(e.published_at) <= datetime(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (e.published_at IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                query.push(" AND e.id IN (");
+                let mut sep = query.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
             }
             query.push(" AND COALESCE(es.is_read, FALSE) = FALSE");
             query.push(" ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = TRUE, updated_at = excluded.updated_at");
@@ -2800,15 +2905,71 @@ async fn mark_all_read(
                     .push_bind(folder)
                     .push("))");
             }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                snapshots
+                    .push(" AND ((e.published_at IS NOT NULL AND datetime(e.published_at) <= datetime(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (e.published_at IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                snapshots.push(" AND e.id IN (");
+                let mut sep = snapshots.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
+            }
             snapshots.push(")");
             snapshots
                 .build()
                 .execute(&mut **tx_inner)
                 .await
                 .map_err(|_| ApiError::internal())?;
-            updated
+            (updated, marked_ids)
         }
         DbTx::Postgres(tx_inner) => {
+            let mut ids_query = QueryBuilder::<Postgres>::new(
+                "SELECT e.id FROM entries e JOIN subscriptions s ON s.feed_id = e.feed_id \
+                 LEFT JOIN entry_states es ON es.entry_id = e.id AND es.user_id = s.user_id \
+                 WHERE s.user_id = ",
+            );
+            ids_query.push_bind(user.id);
+            if let Some(feed_id) = input.feed_id.as_deref() {
+                ids_query.push(" AND s.feed_id = ").push_bind(feed_id);
+            }
+            if let Some(folder) = input.folder.as_deref() {
+                ids_query
+                    .push(" AND (s.folder = ")
+                    .push_bind(folder)
+                    .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
+                    .push_bind(folder)
+                    .push("))");
+            }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                ids_query
+                    .push(" AND ((feedloom_parse_timestamptz(e.published_at) IS NOT NULL AND feedloom_parse_timestamptz(e.published_at) <= feedloom_parse_timestamptz(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (feedloom_parse_timestamptz(e.published_at) IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                ids_query.push(" AND e.id IN (");
+                let mut sep = ids_query.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
+            }
+            ids_query.push(" AND COALESCE(es.is_read, FALSE) = FALSE LIMIT 500");
+            let marked_ids: Vec<String> = ids_query
+                .build_query_scalar()
+                .fetch_all(&mut **tx_inner)
+                .await
+                .map_err(|_| ApiError::internal())?;
+
             let mut query = QueryBuilder::<Postgres>::new(
                 "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) SELECT ",
             );
@@ -2832,6 +2993,22 @@ async fn mark_all_read(
                     .push(" OR EXISTS (SELECT 1 FROM subscription_folders sf WHERE sf.user_id = s.user_id AND sf.feed_id = s.feed_id AND sf.folder = ")
                     .push_bind(folder)
                     .push("))");
+            }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                query
+                    .push(" AND ((feedloom_parse_timestamptz(e.published_at) IS NOT NULL AND feedloom_parse_timestamptz(e.published_at) <= feedloom_parse_timestamptz(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (feedloom_parse_timestamptz(e.published_at) IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                query.push(" AND e.id IN (");
+                let mut sep = query.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
             }
             query.push(" AND COALESCE(es.is_read, FALSE) = FALSE");
             query.push(" ON CONFLICT(user_id, entry_id) DO UPDATE SET is_read = TRUE, updated_at = excluded.updated_at");
@@ -2861,20 +3038,36 @@ async fn mark_all_read(
                     .push_bind(folder)
                     .push("))");
             }
+            if let Some((cutoff_epoch, cutoff_iso)) = cutoff.as_ref() {
+                snapshots
+                    .push(" AND ((feedloom_parse_timestamptz(e.published_at) IS NOT NULL AND feedloom_parse_timestamptz(e.published_at) <= feedloom_parse_timestamptz(")
+                    .push_bind(cutoff_iso.as_str())
+                    .push(")) OR (feedloom_parse_timestamptz(e.published_at) IS NULL AND e.created_at <= ")
+                    .push_bind(*cutoff_epoch)
+                    .push("))");
+            }
+            if let Some(ids) = entry_ids.as_ref() {
+                snapshots.push(" AND e.id IN (");
+                let mut sep = snapshots.separated(", ");
+                for id in ids {
+                    sep.push_bind(id.as_str());
+                }
+                sep.push_unseparated(")");
+            }
             snapshots.push(")");
             snapshots
                 .build()
                 .execute(&mut **tx_inner)
                 .await
                 .map_err(|_| ApiError::internal())?;
-            updated
+            (updated, marked_ids)
         }
     };
     tx.commit().await.map_err(|_| ApiError::internal())?;
     reschedule_user_feeds(&state.pool, user.id, state.poll_minutes)
         .await
         .map_err(|_| ApiError::internal())?;
-    Ok(Json(serde_json::json!({"updated": updated})))
+    Ok(Json(serde_json::json!({"updated": updated, "entry_ids": marked_ids})))
 }
 
 async fn export_backup(
