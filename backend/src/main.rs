@@ -373,6 +373,7 @@ struct BoardDto {
     name: String,
     created_at: i64,
     entry_count: i64,
+    feed_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -404,6 +405,7 @@ struct FilterRuleDto {
     pattern: String,
     action: String,
     target_board_id: Option<String>,
+    expires_at: Option<i64>,
     created_at: i64,
 }
 
@@ -415,6 +417,7 @@ struct CreateFilterRuleInput {
     pattern: String,
     action: Option<String>,
     target_board_id: Option<String>,
+    expires_in_days: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -810,7 +813,12 @@ fn app_router(state: AppState) -> Router {
         .route("/api/mcp/tokens", get(list_mcp_tokens).post(create_mcp_token))
         .route("/api/mcp/tokens/{token_id}", axum::routing::delete(revoke_mcp_token))
         .route("/api/boards", get(list_boards).post(create_board))
+        .route("/api/boards/feed/{token}", get(serve_board_atom_feed))
         .route("/api/boards/{board_id}", axum::routing::delete(delete_board))
+        .route(
+            "/api/boards/{board_id}/feed-token",
+            post(create_board_feed_token).delete(revoke_board_feed_token),
+        )
         .route("/api/boards/{board_id}/entries", get(list_board_entries))
         .route(
             "/api/boards/{board_id}/entries/{entry_id}",
@@ -2597,9 +2605,10 @@ async fn list_entries(
     let rules = db_fetch_all!(
         &state.pool,
         FilterRuleDto,
-        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
-         FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
-        user.id
+        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at \
+         FROM filter_rules WHERE user_id = $1 AND (expires_at IS NULL OR expires_at > $2) ORDER BY created_at DESC",
+        user.id,
+        now()
     )
     .unwrap_or_default();
     let dedup_enabled: bool = db_fetch_optional_scalar!(
@@ -4798,6 +4807,94 @@ async fn persist_entries_in_connection(
          JOIN subscriptions s ON s.user_id = es.user_id AND s.feed_id = e.feed_id \
          LEFT JOIN article_extractions ax ON ax.entry_id = e.id WHERE e.feed_id = $1 AND es.is_saved = TRUE \
          ON CONFLICT(user_id, feed_url, guid) DO UPDATE SET entry_id = excluded.entry_id, feed_id = excluded.feed_id, feed_title = excluded.feed_title, folder = excluded.folder, url = excluded.url, title = excluded.title, author = excluded.author, summary = excluded.summary, content_html = excluded.content_html, full_text_html = excluded.full_text_html, published_at = excluded.published_at, is_read = excluded.is_read, saved_at = excluded.saved_at", feed_id)?;
+
+    auto_save_entries_to_boards(tx, feed_id).await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct AutoBoardRuleRow {
+    user_id: i64,
+    folder: String,
+    scope_type: String,
+    scope_value: Option<String>,
+    match_field: String,
+    pattern: String,
+    target_board_id: String,
+    expires_at: Option<i64>,
+}
+
+async fn auto_save_entries_to_boards(
+    tx: &mut DbTx<'_>,
+    feed_id: &str,
+) -> Result<(), sqlx::Error> {
+    let ts = now();
+    let rules = db_fetch_all!(
+        &mut *tx,
+        AutoBoardRuleRow,
+        "SELECT r.user_id, s.folder, r.scope_type, r.scope_value, r.match_field, r.pattern, r.target_board_id, r.expires_at \
+         FROM filter_rules r \
+         JOIN subscriptions s ON s.user_id = r.user_id AND s.feed_id = $1 \
+         WHERE r.target_board_id IS NOT NULL AND (r.expires_at IS NULL OR r.expires_at > $2)",
+        feed_id,
+        ts
+    )?;
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let entries = db_fetch_all!(
+        &mut *tx,
+        EntryDto,
+        "SELECT e.id, e.feed_id, f.title AS feed_title, e.title, e.url, e.author, e.summary, \
+         e.content_html, NULL AS full_text_html, e.media_url, e.media_type, e.published_at, \
+         FALSE AS is_read, FALSE AS is_saved \
+         FROM entries e JOIN feeds f ON f.id = e.feed_id WHERE e.feed_id = $1",
+        feed_id
+    )?;
+    for rule_row in rules {
+        if rule_row.scope_type == "feed" && rule_row.scope_value.as_deref() != Some(feed_id) {
+            continue;
+        }
+        if rule_row.scope_type == "folder"
+            && rule_row.scope_value.as_deref() != Some(rule_row.folder.as_str())
+        {
+            continue;
+        }
+        let rule = FilterRuleDto {
+            id: String::new(),
+            scope_type: rule_row.scope_type,
+            scope_value: rule_row.scope_value,
+            match_field: rule_row.match_field,
+            pattern: rule_row.pattern,
+            action: "priority".to_owned(),
+            target_board_id: Some(rule_row.target_board_id.clone()),
+            expires_at: rule_row.expires_at,
+            created_at: ts,
+        };
+        for entry in &entries {
+            if entry_matches_rule(entry, &rule) {
+                db_execute!(
+                    &mut *tx,
+                    "INSERT INTO board_entries (board_id, user_id, entry_id, note, highlights_json, added_at) \
+                     VALUES ($1, $2, $3, NULL, NULL, $4) \
+                     ON CONFLICT (board_id, entry_id) DO NOTHING",
+                    &rule_row.target_board_id,
+                    rule_row.user_id,
+                    &entry.id,
+                    ts
+                )?;
+                db_execute!(
+                    &mut *tx,
+                    "INSERT INTO entry_states (user_id, entry_id, is_read, is_saved, updated_at) \
+                     VALUES ($1, $2, FALSE, TRUE, $3) \
+                     ON CONFLICT (user_id, entry_id) DO UPDATE SET is_saved = TRUE, updated_at = excluded.updated_at",
+                    rule_row.user_id,
+                    &entry.id,
+                    ts
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5127,9 +5224,9 @@ async fn list_boards(
     let boards = db_fetch_all!(
         &state.pool,
         BoardDto,
-        "SELECT b.id, b.name, b.created_at, COUNT(be.entry_id) AS entry_count \
+        "SELECT b.id, b.name, b.created_at, COUNT(be.entry_id) AS entry_count, b.feed_token \
          FROM boards b LEFT JOIN board_entries be ON be.board_id = b.id AND be.user_id = b.user_id \
-         WHERE b.user_id = $1 GROUP BY b.id, b.name, b.created_at ORDER BY b.name",
+         WHERE b.user_id = $1 GROUP BY b.id, b.name, b.created_at, b.feed_token ORDER BY b.name",
         user.id
     )
     .map_err(|_| ApiError::internal())?;
@@ -5166,7 +5263,183 @@ async fn create_board(
         name: name.to_owned(),
         created_at,
         entry_count: 0,
+        feed_token: None,
     }))
+}
+
+async fn create_board_feed_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(board_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let updated = db_execute!(
+        &state.pool,
+        "UPDATE boards SET feed_token = $1 WHERE id = $2 AND user_id = $3",
+        &token,
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if updated == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Board not found."));
+    }
+    let feed_url = format!("{}/api/boards/feed/{token}.xml", state.public_origin);
+    Ok(Json(serde_json::json!({
+        "feed_token": token,
+        "feed_url": feed_url,
+    })))
+}
+
+async fn revoke_board_feed_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(board_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    check_origin(&headers, &state.public_origin)?;
+    let user = require_user(&state, &headers).await?;
+    let updated = db_execute!(
+        &state.pool,
+        "UPDATE boards SET feed_token = NULL WHERE id = $1 AND user_id = $2",
+        &board_id,
+        user.id
+    )
+    .map_err(|_| ApiError::internal())?;
+    if updated == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Board not found."));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(FromRow)]
+struct BoardFeedMetaRow {
+    id: String,
+    user_id: i64,
+    name: String,
+}
+
+#[derive(FromRow)]
+struct BoardFeedItemRow {
+    entry_id: String,
+    title: String,
+    feed_title: String,
+    url: Option<String>,
+    author: Option<String>,
+    summary: Option<String>,
+    published_at: Option<String>,
+    note: Option<String>,
+    highlights_json: Option<String>,
+    added_at: i64,
+}
+
+async fn serve_board_atom_feed(
+    State(state): State<AppState>,
+    Path(raw_token): Path<String>,
+) -> Result<Response, ApiError> {
+    let token = raw_token.strip_suffix(".xml").unwrap_or(&raw_token);
+    if token.is_empty() || token.len() > 128 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Feed not found."));
+    }
+    let board = db_fetch_optional!(
+        &state.pool,
+        BoardFeedMetaRow,
+        "SELECT id, user_id, name FROM boards WHERE feed_token = $1",
+        token
+    )
+    .map_err(|_| ApiError::internal())?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Feed not found."))?;
+    let items = db_fetch_all!(
+        &state.pool,
+        BoardFeedItemRow,
+        "SELECT be.entry_id, e.title, f.title AS feed_title, e.url, e.author, e.summary, \
+         e.published_at, be.note, be.highlights_json, be.added_at \
+         FROM board_entries be \
+         JOIN entries e ON e.id = be.entry_id \
+         JOIN feeds f ON f.id = e.feed_id \
+         WHERE be.board_id = $1 AND be.user_id = $2 \
+         ORDER BY be.added_at DESC LIMIT 50",
+        &board.id,
+        board.user_id
+    )
+    .map_err(|_| ApiError::internal())?;
+    let updated_iso = items
+        .first()
+        .and_then(|item| chrono::DateTime::from_timestamp(item.added_at, 0))
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339();
+    let self_url = format!("{}/api/boards/feed/{token}.xml", state.public_origin);
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <feed xmlns=\"http://www.w3.org/2005/Atom\">\n\
+           <id>urn:feedloom:board:{}</id>\n\
+           <title>{}</title>\n\
+           <updated>{}</updated>\n\
+           <link rel=\"self\" type=\"application/atom+xml\" href=\"{}\"/>\n",
+        html_escape::encode_text(&board.id),
+        html_escape::encode_text(&board.name),
+        html_escape::encode_text(&updated_iso),
+        html_escape::encode_text(&self_url),
+    );
+    for item in items {
+        let item_updated = item
+            .published_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| chrono::DateTime::from_timestamp(item.added_at, 0).map(|d| d.to_rfc3339()))
+            .unwrap_or_else(|| updated_iso.clone());
+        let mut summary_parts = Vec::new();
+        if let Some(note) = item.note.as_deref().filter(|s| !s.trim().is_empty()) {
+            summary_parts.push(format!("Note: {note}"));
+        }
+        if let Some(highlights) = item
+            .highlights_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .filter(|h| !h.is_empty())
+        {
+            summary_parts.push(format!("Highlights:\n{}", highlights.join("\n")));
+        }
+        if let Some(summary) = item.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            summary_parts.push(summary.to_owned());
+        }
+        let summary_text = summary_parts.join("\n\n");
+        xml.push_str(&format!(
+            "  <entry>\n\
+                 <id>urn:feedloom:entry:{}</id>\n\
+                 <title>{}</title>\n\
+                 <updated>{}</updated>\n",
+            html_escape::encode_text(&item.entry_id),
+            html_escape::encode_text(&item.title),
+            html_escape::encode_text(&item_updated),
+        ));
+        if let Some(url) = item.url.as_deref().filter(|s| !s.is_empty()) {
+            xml.push_str(&format!(
+                "    <link rel=\"alternate\" href=\"{}\"/>\n",
+                html_escape::encode_text(url)
+            ));
+        }
+        let author = item.author.as_deref().unwrap_or(&item.feed_title);
+        xml.push_str(&format!(
+            "    <author><name>{}</name></author>\n",
+            html_escape::encode_text(author)
+        ));
+        if !summary_text.is_empty() {
+            xml.push_str(&format!(
+                "    <summary type=\"text\">{}</summary>\n",
+                html_escape::encode_text(&summary_text)
+            ));
+        }
+        xml.push_str("  </entry>\n");
+    }
+    xml.push_str("</feed>\n");
+    Ok((
+        [(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")],
+        xml,
+    )
+        .into_response())
 }
 
 async fn delete_board(
@@ -5334,7 +5607,7 @@ async fn list_filter_rules(
     let rules = db_fetch_all!(
         &state.pool,
         FilterRuleDto,
-        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
+        "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at \
          FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
         user.id
     )
@@ -5368,6 +5641,40 @@ async fn create_filter_rule(
     if !matches!(action, "mute" | "priority") {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Invalid rule action."));
     }
+    let expires_at = match input.expires_in_days {
+        Some(days) => {
+            if !(1..=365).contains(&days) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "expires_in_days must be between 1 and 365.",
+                ));
+            }
+            Some(now() + days * 86_400)
+        }
+        None => None,
+    };
+    let target_board_id = input
+        .target_board_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(board_id) = target_board_id.as_deref() {
+        let board_exists: bool = db_fetch_scalar!(
+            &state.pool,
+            _,
+            "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+            board_id,
+            user.id
+        )
+        .map_err(|_| ApiError::internal())?;
+        if !board_exists {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Target board not found.",
+            ));
+        }
+    }
     let id = Uuid::new_v4().to_string();
     let created_at = now();
     let scope_value = input
@@ -5378,8 +5685,8 @@ async fn create_filter_rule(
         .map(str::to_owned);
     db_execute!(
         &state.pool,
-        "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         &id,
         user.id,
         scope_type,
@@ -5387,7 +5694,8 @@ async fn create_filter_rule(
         match_field,
         pattern,
         action,
-        &input.target_board_id,
+        &target_board_id,
+        expires_at,
         created_at
     )
     .map_err(|_| ApiError::internal())?;
@@ -5398,7 +5706,8 @@ async fn create_filter_rule(
         match_field: match_field.to_owned(),
         pattern: pattern.to_owned(),
         action: action.to_owned(),
-        target_board_id: input.target_board_id,
+        target_board_id,
+        expires_at,
         created_at,
     }))
 }
@@ -5423,41 +5732,85 @@ async fn delete_filter_rule(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn pattern_matches(haystack: &str, raw_pattern: &str) -> bool {
+    let trimmed = raw_pattern.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let has_operators = trimmed.contains(" OR ")
+        || trimmed.contains(" or ")
+        || trimmed.contains(" AND ")
+        || trimmed.contains(" and ")
+        || trimmed.split_whitespace().any(|t| t.starts_with('-') && t.len() > 1);
+    if !has_operators {
+        return hay.contains(&trimmed.to_ascii_lowercase());
+    }
+    let mut or_clauses = Vec::new();
+    let mut rest = trimmed;
+    loop {
+        let lower_rest = rest.to_ascii_lowercase();
+        if let Some(pos) = lower_rest.find(" or ") {
+            or_clauses.push(rest[..pos].trim());
+            rest = &rest[pos + 4..];
+        } else {
+            or_clauses.push(rest.trim());
+            break;
+        }
+    }
+    or_clauses.into_iter().any(|clause| {
+        if clause.is_empty() {
+            return false;
+        }
+        let mut matched_any_positive = false;
+        let mut saw_positive = false;
+        for token in clause.split_whitespace() {
+            if token.eq_ignore_ascii_case("and") {
+                continue;
+            }
+            if let Some(neg) = token.strip_prefix('-').filter(|s| !s.is_empty()) {
+                if hay.contains(&neg.to_ascii_lowercase()) {
+                    return false;
+                }
+            } else {
+                saw_positive = true;
+                if hay.contains(&token.to_ascii_lowercase()) {
+                    matched_any_positive = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        !saw_positive || matched_any_positive
+    })
+}
+
 fn entry_matches_rule(entry: &EntryDto, rule: &FilterRuleDto) -> bool {
+    if rule.expires_at.is_some_and(|exp| exp <= now()) {
+        return false;
+    }
     if rule.scope_type == "feed"
         && rule.scope_value.as_deref() != Some(entry.feed_id.as_str())
     {
         return false;
     }
-    let needle = rule.pattern.to_ascii_lowercase();
     match rule.match_field.as_str() {
-        "title" => entry.title.to_ascii_lowercase().contains(&needle),
-        "author" => entry
-            .author
-            .as_deref()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(&needle),
+        "title" => pattern_matches(&entry.title, &rule.pattern),
+        "author" => pattern_matches(entry.author.as_deref().unwrap_or_default(), &rule.pattern),
         "domain" => entry
             .url
             .as_deref()
             .and_then(|u| Url::parse(u).ok())
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .is_some_and(|h| h.contains(&needle)),
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .is_some_and(|h| pattern_matches(&h, &rule.pattern)),
         _ => {
-            entry.title.to_ascii_lowercase().contains(&needle)
-                || entry
-                    .author
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-                || entry
-                    .summary
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .contains(&needle)
+            let combined = format!(
+                "{} {} {}",
+                entry.title,
+                entry.author.as_deref().unwrap_or_default(),
+                entry.summary.as_deref().unwrap_or_default()
+            );
+            pattern_matches(&combined, &rule.pattern)
         }
     }
 }

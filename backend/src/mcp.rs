@@ -155,6 +155,7 @@ struct FilterRuleSummary {
     pattern: String,
     action: String,
     target_board_id: Option<String>,
+    expires_at: Option<i64>,
     created_at: i64,
 }
 
@@ -184,10 +185,14 @@ struct CreateFilterRuleInput {
     scope_value: Option<String>,
     #[schemars(description = "Field to match: title, author, domain, or any. Defaults to title.")]
     match_field: Option<String>,
-    #[schemars(description = "Text pattern to match (case-insensitive substring).")]
+    #[schemars(description = "Text pattern to match (supports AND, OR, and -exclude).")]
     pattern: String,
     #[schemars(description = "Action: mute or priority. Defaults to mute.")]
     action: Option<String>,
+    #[schemars(description = "Optional board ID to auto-save matching entries on ingestion.")]
+    target_board_id: Option<String>,
+    #[schemars(description = "Optional expiration in days (1 to 365).")]
+    expires_in_days: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -888,7 +893,7 @@ impl FeedloomMcp {
         let rules = db_fetch_all!(
             &self.pool,
             FilterRuleSummary,
-            "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at \
+            "SELECT id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at \
              FROM filter_rules WHERE user_id = $1 ORDER BY created_at DESC",
             user_id,
         )
@@ -929,6 +934,37 @@ impl FeedloomMcp {
                 None,
             ));
         }
+        let expires_at = match input.expires_in_days {
+            Some(days) => {
+                if !(1..=365).contains(&days) {
+                    return Err(McpError::invalid_params(
+                        "expires_in_days must be between 1 and 365.",
+                        None,
+                    ));
+                }
+                Some(now() + days * 86_400)
+            }
+            None => None,
+        };
+        let target_board_id = input
+            .target_board_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(board_id) = target_board_id.as_deref() {
+            let exists: bool = db_fetch_scalar!(
+                &self.pool,
+                _,
+                "SELECT EXISTS (SELECT 1 FROM boards WHERE id = $1 AND user_id = $2)",
+                board_id,
+                user_id,
+            )
+            .map_err(|_| database_error())?;
+            if !exists {
+                return Err(McpError::invalid_params("Target board not found.", None));
+            }
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let created_at = now();
         let scope_value = input
@@ -939,8 +975,8 @@ impl FeedloomMcp {
             .map(str::to_owned);
         db_execute!(
             &self.pool,
-            "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8)",
+            "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             &id,
             user_id,
             scope_type,
@@ -948,6 +984,8 @@ impl FeedloomMcp {
             match_field,
             pattern,
             action,
+            &target_board_id,
+            expires_at,
             created_at,
         )
         .map_err(|_| database_error())?;
@@ -958,7 +996,8 @@ impl FeedloomMcp {
             match_field: match_field.to_owned(),
             pattern: pattern.to_owned(),
             action: action.to_owned(),
-            target_board_id: None,
+            target_board_id,
+            expires_at,
             created_at,
         })
     }
@@ -1557,6 +1596,8 @@ mod tests {
                         match_field: Some("title".to_owned()),
                         pattern: "sponsored".to_owned(),
                         action: Some("mute".to_owned()),
+                        target_board_id: None,
+                        expires_in_days: Some(7),
                     },
                 )
                 .await
