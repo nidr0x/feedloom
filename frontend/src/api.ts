@@ -69,6 +69,7 @@ export type Board = {
   name: string;
   created_at: number;
   entry_count: number;
+  feed_token?: string | null;
 };
 
 export type BoardEntry = {
@@ -86,6 +87,7 @@ export type FilterRule = {
   pattern: string;
   action: "mute" | "priority";
   target_board_id?: string | null;
+  expires_at?: number | null;
   created_at: number;
 };
 

@@ -432,6 +432,8 @@ function App() {
   const [rulePattern, setRulePattern] = useState("");
   const [ruleField, setRuleField] = useState<FilterRule["match_field"]>("title");
   const [ruleAction, setRuleAction] = useState<FilterRule["action"]>("mute");
+  const [ruleExpiresDays, setRuleExpiresDays] = useState<"" | "1" | "7" | "30">("");
+  const [ruleTargetBoardId, setRuleTargetBoardId] = useState("");
   const [rulesBusy, setRulesBusy] = useState(false);
   const [markReadOnScroll, setMarkReadOnScroll] = useState(false);
   const [dedupEnabled, setDedupEnabled] = useState(false);
@@ -2319,6 +2321,57 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                   <span>{activeBoard.entry_count} saved {activeBoard.entry_count === 1 ? "article" : "articles"} in board</span>
                 </div>
                 <div className="feed-health-actions">
+                  {activeBoard.feed_token ? (
+                    <>
+                      <button
+                        className="button button-quiet feed-refresh"
+                        type="button"
+                        onClick={async () => {
+                          const url = `${window.location.origin}/api/boards/feed/${activeBoard.feed_token}.xml`;
+                          try {
+                            await navigator.clipboard.writeText(url);
+                            setPageNotice("Copied board RSS URL.");
+                          } catch {
+                            setPageNotice(url);
+                          }
+                        }}
+                      >
+                        <Copy size={14} /> Copy RSS URL
+                      </button>
+                      <button
+                        className="button button-quiet feed-refresh"
+                        type="button"
+                        onClick={async () => {
+                          await api(`/api/boards/${encodeURIComponent(activeBoard.id)}/feed-token`, { method: "DELETE" });
+                          setBoards((prev) => prev.map((b) => b.id === activeBoard.id ? { ...b, feed_token: null } : b));
+                          setPageNotice(`Revoked RSS feed for “${activeBoard.name}”.`);
+                        }}
+                      >
+                        <X size={14} /> Revoke RSS
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      className="button button-quiet feed-refresh"
+                      type="button"
+                      onClick={async () => {
+                        const result = await api<{ feed_token: string; feed_url: string }>(
+                          `/api/boards/${encodeURIComponent(activeBoard.id)}/feed-token`,
+                          { method: "POST" },
+                        );
+                        setBoards((prev) => prev.map((b) => b.id === activeBoard.id ? { ...b, feed_token: result.feed_token } : b));
+                        const url = `${window.location.origin}/api/boards/feed/${result.feed_token}.xml`;
+                        try {
+                          await navigator.clipboard.writeText(url);
+                          setPageNotice("Board RSS enabled and URL copied.");
+                        } catch {
+                          setPageNotice(`Board RSS enabled: ${url}`);
+                        }
+                      }}
+                    >
+                      <Rss size={14} /> Enable RSS
+                    </button>
+                  )}
                   <button
                     className="button button-quiet feed-unsubscribe"
                     type="button"
@@ -3191,10 +3244,14 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                       match_field: ruleField,
                       pattern: rulePattern.trim(),
                       action: ruleAction,
+                      expires_in_days: ruleExpiresDays ? Number(ruleExpiresDays) : null,
+                      target_board_id: ruleAction === "priority" && ruleTargetBoardId ? ruleTargetBoardId : null,
                     }),
                   });
                   setRules((prev) => [created, ...prev]);
                   setRulePattern("");
+                  setRuleExpiresDays("");
+                  setRuleTargetBoardId("");
                   await loadEntries();
                 } finally {
                   setRulesBusy(false);
@@ -3211,9 +3268,23 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                 <option value="domain">Domain</option>
                 <option value="any">Any</option>
               </select>
+              <select value={ruleExpiresDays} onChange={(e) => setRuleExpiresDays(e.target.value as "" | "1" | "7" | "30")} aria-label="Expiration">
+                <option value="">Permanent</option>
+                <option value="1">1 day</option>
+                <option value="7">7 days</option>
+                <option value="30">30 days</option>
+              </select>
+              {ruleAction === "priority" && boards.length > 0 && (
+                <select value={ruleTargetBoardId} onChange={(e) => setRuleTargetBoardId(e.target.value)} aria-label="Auto-save to board">
+                  <option value="">No board</option>
+                  {boards.map((board) => (
+                    <option key={board.id} value={board.id}>→ {board.name}</option>
+                  ))}
+                </select>
+              )}
               <input
                 type="text"
-                placeholder="Keyword or domain…"
+                placeholder="Keyword (supports AND, OR, -exclude)…"
                 value={rulePattern}
                 onChange={(e) => setRulePattern(e.target.value)}
               />
@@ -3223,10 +3294,17 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
               <p className="settings-copy">No filter rules yet.</p>
             ) : (
               <div className="rules-list">
-                {rules.map((rule) => (
+                {rules.map((rule) => {
+                  const targetBoard = rule.target_board_id ? boards.find((b) => b.id === rule.target_board_id) : undefined;
+                  const isExpired = Boolean(rule.expires_at && rule.expires_at * 1000 <= Date.now());
+                  return (
                   <div key={rule.id} className="rules-item">
                     <div>
-                      <strong>{rule.action === "mute" ? "Mute" : "Priority"}</strong> · {rule.match_field} contains “{rule.pattern}”
+                      <strong>{rule.action === "mute" ? "Mute" : "Priority"}</strong> · {rule.match_field} matches “{rule.pattern}”
+                      {targetBoard && <span> · → {targetBoard.name}</span>}
+                      {rule.expires_at && (
+                        <span> · {isExpired ? "Expired" : `Expires ${formatEpoch(rule.expires_at, localeMeta.bcp47)}`}</span>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -3247,7 +3325,8 @@ function EntryMediaPlayer({ entry }: { entry: Entry }) {
                       <Trash2 size={15} />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
             <div className="board-bar" style={{ marginTop: 16 }}>

@@ -3358,3 +3358,272 @@ async fn mark_all_read_supports_older_than_days_entry_ids_and_undo_and_recently_
     assert_eq!(recent[0]["id"], "e-old");
     assert_eq!(recent[1]["id"], "e-mid");
 }
+
+#[test]
+fn boolean_pattern_matching_supports_and_or_and_exclusions() {
+    assert!(pattern_matches("Rust async runtime release", "rust"));
+    assert!(pattern_matches("Rust async runtime release", "rust AND async"));
+    assert!(!pattern_matches("Rust sync runtime release", "rust AND async"));
+    assert!(pattern_matches("Go 1.24 released", "rust OR go"));
+    assert!(pattern_matches("Rust 1.90 released", "rust -beta"));
+    assert!(!pattern_matches("Rust 1.90 beta released", "rust -beta"));
+    assert!(pattern_matches(
+        "New Zig compiler release",
+        "rust OR zig -nightly"
+    ));
+    assert!(!pattern_matches(
+        "New Zig nightly release",
+        "rust OR zig -nightly"
+    ));
+}
+
+#[tokio::test]
+async fn expired_filter_rules_ignored_and_target_board_auto_saves_on_ingestion() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "user-phase2-rules").await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+
+    sqlx::query("INSERT INTO feeds (id, url, title) VALUES ('f-p2', 'https://p2.test/rss', 'P2 Feed')")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO subscriptions (id, user_id, feed_id, folder, created_at) VALUES ('s-p2', ?, 'f-p2', 'Tech', 1)")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO boards (id, user_id, name, created_at) VALUES ('b-auto', ?, 'AutoBoard', 1)")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // Expired mute rule should not hide "Secret"
+    sqlx::query(
+        "INSERT INTO filter_rules (id, user_id, scope_type, scope_value, match_field, pattern, action, target_board_id, expires_at, created_at) \
+         VALUES ('r-exp', ?, 'global', NULL, 'title', 'secret', 'mute', NULL, ?, 1)",
+    )
+    .bind(user_id)
+    .bind(now() - 60)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // Active priority rule with boolean expression and target_board_id
+    let create_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/rules")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "scope_type": "global",
+                        "match_field": "title",
+                        "pattern": "rust -nightly",
+                        "action": "priority",
+                        "target_board_id": "b-auto",
+                        "expires_in_days": 7
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::OK);
+
+    // Persist 3 entries: one matches auto-board, one excluded by -nightly, one has "Secret"
+    persist_entries(
+        &DbPool::Sqlite(env.pool.clone()),
+        "f-p2",
+        vec![
+            ParsedEntry {
+                guid: "g-1".to_owned(),
+                url: Some("https://p2.test/1".to_owned()),
+                title: "Rust release notes".to_owned(),
+                author: Some("Alice".to_owned()),
+                summary: Some("Release summary".to_owned()),
+                content_html: None,
+                media_url: None,
+                media_type: None,
+                published_at: None,
+            },
+            ParsedEntry {
+                guid: "g-2".to_owned(),
+                url: Some("https://p2.test/2".to_owned()),
+                title: "Rust nightly notes".to_owned(),
+                author: Some("Alice".to_owned()),
+                summary: Some("Nightly".to_owned()),
+                content_html: None,
+                media_url: None,
+                media_type: None,
+                published_at: None,
+            },
+            ParsedEntry {
+                guid: "g-3".to_owned(),
+                url: Some("https://p2.test/3".to_owned()),
+                title: "Secret announcement".to_owned(),
+                author: Some("Bob".to_owned()),
+                summary: None,
+                content_html: None,
+                media_url: None,
+                media_type: None,
+                published_at: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    // Expired mute rule did not hide "Secret announcement"
+    let list_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/entries?state=unread")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_body: Vec<serde_json::Value> = response_json(list_res).await;
+    assert_eq!(list_body.len(), 3);
+
+    // Only "Rust release notes" was auto-saved to AutoBoard
+    let board_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/boards/b-auto/entries")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(board_res.status(), StatusCode::OK);
+    let board_items: Vec<serde_json::Value> = response_json(board_res).await;
+    assert_eq!(board_items.len(), 1);
+    assert_eq!(board_items[0]["title"], "Rust release notes");
+}
+
+#[tokio::test]
+async fn board_atom_feed_token_lifecycle_and_xml_output() {
+    let env = test_environment().await;
+    let (user_id, token) = add_user(&env.pool, "user-board-rss").await;
+    let cookie = format!("{SESSION_COOKIE}={token}");
+
+    sqlx::query("INSERT INTO feeds (id, url, title) VALUES ('f-br', 'https://br.test/rss', 'BR Feed')")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO entries (id, feed_id, guid, url, title, author, summary, created_at) VALUES ('e-br', 'f-br', 'g-br', 'https://br.test/1', 'Atom & Feed Title', 'Carol', 'Body text', 1)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO boards (id, user_id, name, created_at) VALUES ('b-rss', ?, 'Curated Picks', 1)")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO board_entries (board_id, user_id, entry_id, note, highlights_json, added_at) VALUES ('b-rss', ?, 'e-br', 'Worth reading', ?, 100)")
+        .bind(user_id)
+        .bind(serde_json::json!(["Key quote"]).to_string())
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // Enable feed token
+    let tok_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/boards/b-rss/feed-token")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_res.status(), StatusCode::OK);
+    let tok_body: serde_json::Value = response_json(tok_res).await;
+    let feed_token = tok_body["feed_token"].as_str().unwrap().to_owned();
+
+    // Public Atom feed serves escaped XML including note and highlight
+    let feed_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/boards/feed/{feed_token}.xml"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_res.status(), StatusCode::OK);
+    assert_eq!(
+        feed_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/atom+xml; charset=utf-8")
+    );
+    let xml = String::from_utf8(
+        axum::body::to_bytes(feed_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(xml.contains("http://www.w3.org/2005/Atom"));
+    assert!(xml.contains("Atom &amp; Feed Title"));
+    assert!(xml.contains("Worth reading"));
+    assert!(xml.contains("Key quote"));
+
+    // Revoke token -> 404
+    let revoke_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/boards/b-rss/feed-token")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost:5173")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+    let gone_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/boards/feed/{feed_token}.xml"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone_res.status(), StatusCode::NOT_FOUND);
+}
